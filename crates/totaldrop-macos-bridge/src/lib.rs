@@ -344,8 +344,10 @@ pub fn validate_finder_file_urls(
 
 fn inspect_readable_path(path: &Path) -> Option<(bool, u64)> {
     let metadata = std::fs::symlink_metadata(path).ok()?;
-    if metadata.file_type().is_symlink() {
-        // TotalDrop does not follow symlinks out of a shared selection.
+    let file_type = metadata.file_type();
+    if !file_type.is_file() && !file_type.is_dir() {
+        // Reject symbolic links, FIFOs (named pipes that could block open()),
+        // sockets, and device nodes before attempting to open the path.
         return None;
     }
 
@@ -355,7 +357,9 @@ fn inspect_readable_path(path: &Path) -> Option<(bool, u64)> {
 
         let mut opts = std::fs::OpenOptions::new();
         opts.read(true);
-        opts.custom_flags(libc::O_NOFOLLOW);
+        // `O_NONBLOCK` protects against a TOCTOU swap to a FIFO between
+        // `symlink_metadata` and `open`, ensuring validation never blocks.
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
         let opened = opts.open(path).ok()?;
         let fd_meta = opened.metadata().ok()?;
         if fd_meta.dev() != metadata.dev() || fd_meta.ino() != metadata.ino() {
@@ -373,10 +377,10 @@ fn inspect_readable_path(path: &Path) -> Option<(bool, u64)> {
 
     #[cfg(not(unix))]
     {
-        if metadata.is_dir() {
+        if file_type.is_dir() {
             let _iter = std::fs::read_dir(path).ok()?;
             Some((true, 0))
-        } else if metadata.is_file() {
+        } else if file_type.is_file() {
             let file = std::fs::File::open(path).ok()?;
             let fd_meta = file.metadata().ok()?;
             if !fd_meta.is_file() {
@@ -512,6 +516,63 @@ impl MacLocalizationBundle {
         }
     }
 
+    /// Formats the localized over-limit text warning (`sendTextTooLong`) using `MAX_TEXT`.
+    #[must_use]
+    pub fn format_send_text_too_long(&self) -> String {
+        let limit = self.format_bytes(totaldrop_core::MAX_TEXT);
+        self.strings
+            .get("sendTextTooLong", &[("size", Arg::Text(&limit))])
+    }
+
+    /// Formats a localized completion summary covering text, full file transfers,
+    /// and partial verification failures (including both verified and failed counts
+    /// in all 35 languages).
+    #[must_use]
+    pub fn format_transfer_done_summary(
+        &self,
+        files_ok: usize,
+        files_failed: usize,
+        bytes: u64,
+        is_text: bool,
+        is_sender: bool,
+        folder_display: Option<&str>,
+    ) -> String {
+        if is_text {
+            return if is_sender {
+                self.text("sendTextDone")
+            } else {
+                self.text("receiveTextDone")
+            };
+        }
+        if files_failed > 0 {
+            let failed = u64::try_from(files_failed).unwrap_or(u64::MAX);
+            let failed_msg = self
+                .strings
+                .get("sendSomeFailed", &[("count", Arg::Count(failed))]);
+            if files_ok > 0 {
+                let verified = format_selection_summary(files_ok, bytes, self);
+                return format!("{verified} · {failed_msg}");
+            }
+            return failed_msg;
+        }
+        if !is_sender
+            && let Some(folder) = folder_display
+            && !folder.is_empty()
+        {
+            let safe_folder = self.sanitize_filename(folder);
+            return self
+                .strings
+                .get("receiveSaveTo", &[("folder", Arg::Text(&safe_folder))]);
+        }
+        if is_sender {
+            let ok = u64::try_from(files_ok).unwrap_or(u64::MAX);
+            return self
+                .strings
+                .get("sendDoneBody", &[("count", Arg::Count(ok))]);
+        }
+        format_selection_summary(files_ok, bytes, self)
+    }
+
     /// Exports a JSON snapshot of resolved UI strings and metadata for SwiftUI initialization.
     #[must_use]
     pub fn export_swiftui_json(&self) -> String {
@@ -526,6 +587,8 @@ impl MacLocalizationBundle {
             "locale": self.tag(),
             "isRtl": self.is_rtl(),
             "isDraft": self.has_drafts(),
+            "maxTextBytes": totaldrop_core::MAX_TEXT,
+            "textTooLongMessage": self.format_send_text_too_long(),
             "strings": entries,
         })
         .to_string()
@@ -1108,5 +1171,52 @@ mod tests {
             serde_json::from_str(&bundle.export_swiftui_json()).unwrap();
         assert_eq!(snapshot["locale"], "en");
         assert_eq!(snapshot["isRtl"], false);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn finder_validation_rejects_named_pipe_without_blocking() {
+        let dir =
+            std::env::temp_dir().join(format!("totaldrop-mac-bridge-fifo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fifo = dir.join("blocked.pipe");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(status.success(), "mkfifo failed");
+
+        let url = format!("file://{}", fifo.to_string_lossy());
+        let bundle = english_bundle();
+        let batch = validate_finder_file_urls(&[url], WindowActivity::Idle, true, &bundle);
+        assert!(batch.accepted.is_empty());
+        assert_eq!(batch.skipped.len(), 1);
+        assert_eq!(batch.skipped[0].1, FinderSkipReason::UnreadableOnDisk);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn transfer_done_summary_and_max_text_metadata_are_localized() {
+        let en = english_bundle();
+        let snapshot: serde_json::Value = serde_json::from_str(&en.export_swiftui_json()).unwrap();
+        assert_eq!(snapshot["maxTextBytes"], totaldrop_core::MAX_TEXT);
+        assert!(
+            snapshot["textTooLongMessage"]
+                .as_str()
+                .is_some_and(|s| s.contains("MB"))
+        );
+
+        let en_partial = en.format_transfer_done_summary(2, 1, 4096, false, false, Some("TD"));
+        assert!(en_partial.contains("2"));
+        assert!(en_partial.contains("discarded"));
+
+        let ar =
+            MacLocalizationBundle::from_macos_preferences(&["ar-SA".to_owned()], Some("ar_SA"));
+        let ar_partial = ar.format_transfer_done_summary(2, 1, 4096, false, false, Some("TD"));
+        assert!(!ar_partial.contains("verified"));
+        assert!(!ar_partial.contains("failed"));
+        assert!(!ar_partial.is_empty());
     }
 }

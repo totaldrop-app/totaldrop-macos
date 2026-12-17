@@ -5,6 +5,9 @@
 //! on data streams, verification and atomic placement.
 
 use std::collections::HashSet;
+use std::io::Read as _;
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -189,12 +192,36 @@ const PARALLEL_STREAMS: usize = 4;
 /// Called with `(bytes done, bytes total)` as a transfer moves.
 pub type Progress = Arc<dyn Fn(u64, u64) + Send + Sync>;
 
+/// Optional hook invoked on every newly created destination directory and on
+/// every verified staged `.part` file *before* atomic placement at its final
+/// path. Returning an error aborts publishing without exposing an untagged file.
+pub type PrePublishHook = Arc<dyn Fn(&Path) -> std::io::Result<()> + Send + Sync>;
+
 // ---------------------------------------------------------------------------
 // Sender side
+
+/// Cryptographic and filesystem binding captured when a regular file is scanned.
+///
+/// `send_entry` re-verifies that the path still resolves to the same regular
+/// file (never a symlink) and checks every chunk's BLAKE3 digest against
+/// `chunk_hashes` *before* sealing and transmitting that chunk so bytes
+/// modified after `scan` are never disclosed to the peer.
+#[derive(Debug, Clone)]
+pub struct ScannedFile {
+    /// Path to the regular file on disk.
+    pub path: PathBuf,
+    /// Per-chunk BLAKE3 digests (`CHUNK_SIZE` slices) computed during `scan`.
+    pub chunk_hashes: Arc<[[u8; 32]]>,
+    /// Unix `(st_dev, st_ino)` captured from `fstat` during `scan`.
+    #[cfg(unix)]
+    pub identity: Option<(u64, u64)>,
+}
 
 /// Where a file's bytes come from.
 #[derive(Debug, Clone)]
 pub enum Source {
+    /// A file on disk verified during `scan`, bound by identity and per-chunk digests.
+    Scanned(ScannedFile),
     /// A file on disk, read when it is sent.
     Path(PathBuf),
     /// Bytes held in memory: a text (#313).
@@ -267,11 +294,99 @@ fn mtime(meta: &std::fs::Metadata) -> Option<u64> {
         .map(|d| d.as_secs())
 }
 
-fn hash_file(path: &Path) -> Result<[u8; 32]> {
-    let mut hasher = blake3::Hasher::new();
-    let file = std::fs::File::open(path)?;
-    hasher.update_reader(file)?;
-    Ok(*hasher.finalize().as_bytes())
+fn changed_after_scan(path: &Path) -> Error {
+    Error::Io(std::io::Error::other(format!(
+        "{} {}",
+        path.display(),
+        crate::error::CHANGED_AFTER_SCAN
+    )))
+}
+
+fn read_chunk(file: &mut std::fs::File, buf: &mut [u8]) -> std::io::Result<usize> {
+    let mut filled = 0usize;
+    while filled < buf.len() {
+        let Some(rest) = buf.get_mut(filled..) else {
+            break;
+        };
+        match file.read(rest) {
+            Ok(0) => break,
+            Ok(n) => filled = filled.saturating_add(n),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(filled)
+}
+
+fn scan_file(
+    path: &Path,
+    lmeta: &std::fs::Metadata,
+) -> Result<(u64, [u8; 32], Option<u64>, ScannedFile)> {
+    if !lmeta.file_type().is_file() {
+        return Err(changed_after_scan(path));
+    }
+    let mut file = std::fs::File::open(path)?;
+    let fmeta = file.metadata()?;
+    if !fmeta.file_type().is_file() {
+        return Err(changed_after_scan(path));
+    }
+    #[cfg(unix)]
+    let identity = {
+        let l_id = (lmeta.dev(), lmeta.ino());
+        let f_id = (fmeta.dev(), fmeta.ino());
+        if f_id != l_id {
+            return Err(changed_after_scan(path));
+        }
+        Some(f_id)
+    };
+
+    let mut whole_hasher = blake3::Hasher::new();
+    let mut chunk_hashes = Vec::new();
+    let mut buf = vec![0u8; CHUNK_SIZE];
+    let mut total_bytes: u64 = 0;
+    loop {
+        let n = read_chunk(&mut file, &mut buf)?;
+        if n == 0 {
+            break;
+        }
+        let chunk = buf.get(..n).ok_or(Error::Protocol("chunk size"))?;
+        whole_hasher.update(chunk);
+        chunk_hashes.push(*blake3::hash(chunk).as_bytes());
+        total_bytes = total_bytes
+            .checked_add(n as u64)
+            .ok_or(Error::Protocol("file too large"))?;
+    }
+    if chunk_hashes.is_empty() {
+        // Empty files are transmitted as one empty chunk (`chunk_count(0) == Some(1)`).
+        chunk_hashes.push(*blake3::hash(&[]).as_bytes());
+    }
+    let expected_chunks = chunk_count(total_bytes).ok_or(Error::Protocol("file too large"))?;
+    if chunk_hashes.len() as u64 != expected_chunks {
+        return Err(Error::Protocol("chunk count"));
+    }
+    let end_meta = file.metadata()?;
+    if !end_meta.file_type().is_file()
+        || total_bytes != fmeta.len()
+        || end_meta.len() != total_bytes
+    {
+        return Err(changed_after_scan(path));
+    }
+    #[cfg(unix)]
+    if Some((end_meta.dev(), end_meta.ino())) != identity {
+        return Err(changed_after_scan(path));
+    }
+
+    Ok((
+        total_bytes,
+        *whole_hasher.finalize().as_bytes(),
+        mtime(&fmeta),
+        ScannedFile {
+            path: path.to_path_buf(),
+            chunk_hashes: Arc::from(chunk_hashes),
+            #[cfg(unix)]
+            identity,
+        },
+    ))
 }
 
 fn walk(
@@ -294,15 +409,16 @@ fn walk(
     }
     let ft = meta.file_type();
     if ft.is_file() {
+        let (size, hash, modified, scanned) = scan_file(path, &meta)?;
         out.push(SourceEntry {
             entry: Entry {
                 path: segs,
                 kind: EntryKind::File,
-                size: meta.len(),
-                hash: Some(hash_file(path)?),
-                mtime: mtime(&meta),
+                size,
+                hash: Some(hash),
+                mtime: modified,
             },
-            source: Some(Source::Path(path.to_path_buf())),
+            source: Some(Source::Scanned(scanned)),
         });
     } else if ft.is_dir() {
         out.push(SourceEntry {
@@ -392,6 +508,31 @@ fn check_entries<'a>(entries: impl Iterator<Item = &'a Entry>) -> Result<Vec<Saf
     Ok(safe)
 }
 
+async fn open_verified_regular_file(
+    path: &Path,
+    expected_size: u64,
+    #[cfg(unix)] expected_identity: Option<(u64, u64)>,
+) -> Result<tokio::fs::File> {
+    let lmeta = tokio::fs::symlink_metadata(path).await?;
+    if !lmeta.file_type().is_file() {
+        return Err(changed_after_scan(path));
+    }
+    let file = tokio::fs::File::open(path).await?;
+    let fmeta = file.metadata().await?;
+    if !fmeta.file_type().is_file() || fmeta.len() != expected_size {
+        return Err(changed_after_scan(path));
+    }
+    #[cfg(unix)]
+    {
+        let l_id = (lmeta.dev(), lmeta.ino());
+        let f_id = (fmeta.dev(), fmeta.ino());
+        if f_id != l_id || expected_identity.is_some_and(|id| f_id != id) {
+            return Err(changed_after_scan(path));
+        }
+    }
+    Ok(file)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn send_entry(
     stream: &mut quinn::SendStream,
@@ -403,17 +544,34 @@ async fn send_entry(
     done: Arc<AtomicU64>,
 ) -> Result<()> {
     let chunks = chunk_count(entry.size).ok_or(Error::Protocol("file too large"))?;
+    let mut chunk_hashes: Option<Arc<[[u8; 32]]>> = None;
+    let mut source_path: Option<PathBuf> = None;
     let mut file: Box<dyn tokio::io::AsyncRead + Send + Unpin> = match source {
-        Source::Path(path) => {
-            let file = tokio::fs::File::open(&path).await?;
-            if file.metadata().await?.len() != entry.size {
-                return Err(Error::Io(std::io::Error::other(format!(
-                    "{} {}",
-                    path.display(),
-                    crate::error::CHANGED_AFTER_SCAN
-                ))));
+        Source::Scanned(scanned) => {
+            if scanned.chunk_hashes.len() as u64 != chunks {
+                return Err(Error::Protocol("chunk count"));
             }
-            Box::new(file)
+            let f = open_verified_regular_file(
+                &scanned.path,
+                entry.size,
+                #[cfg(unix)]
+                scanned.identity,
+            )
+            .await?;
+            chunk_hashes = Some(scanned.chunk_hashes);
+            source_path = Some(scanned.path);
+            Box::new(f)
+        }
+        Source::Path(path) => {
+            let f = open_verified_regular_file(
+                &path,
+                entry.size,
+                #[cfg(unix)]
+                None,
+            )
+            .await?;
+            source_path = Some(path);
+            Box::new(f)
         }
         Source::Bytes(bytes) => {
             if bytes.len() as u64 != entry.size {
@@ -428,14 +586,51 @@ async fn send_entry(
         entry: index,
         first_chunk: 0,
     };
-    write_frame(stream, &header.encode()).await?;
+    let mut header_written = false;
+    let mut whole_hasher = blake3::Hasher::new();
     let mut remaining = entry.size;
     let mut buf = vec![0u8; CHUNK_SIZE];
     for i in 0..chunks {
         let len = usize::try_from(remaining.min(limits::CHUNK_SIZE)).unwrap_or(CHUNK_SIZE);
         let slot = buf.get_mut(..len).ok_or(Error::Protocol("chunk size"))?;
-        file.read_exact(slot).await?;
+        if let Err(e) = file.read_exact(slot).await {
+            if e.kind() == std::io::ErrorKind::UnexpectedEof
+                && let Some(p) = source_path.as_deref()
+            {
+                return Err(changed_after_scan(p));
+            }
+            return Err(Error::Io(e));
+        }
+        if let Some(expected_chunks) = chunk_hashes.as_deref() {
+            let chunk_idx = usize::try_from(i).map_err(|_| Error::Protocol("chunk index"))?;
+            let expected = expected_chunks
+                .get(chunk_idx)
+                .ok_or(Error::Protocol("chunk count"))?;
+            if *blake3::hash(slot).as_bytes() != *expected {
+                return Err(match source_path.as_deref() {
+                    Some(p) => changed_after_scan(p),
+                    None => Error::Protocol("chunk hash mismatch"),
+                });
+            }
+        }
+        whole_hasher.update(slot);
         let last = i.saturating_add(1) == chunks;
+        if last && let Some(p) = source_path.as_deref() {
+            let mut trailing = [0u8; 1];
+            if file.read(&mut trailing).await? != 0 {
+                return Err(changed_after_scan(p));
+            }
+            if chunk_hashes.is_some()
+                && let Some(expected_whole) = entry.hash
+                && *whole_hasher.finalize().as_bytes() != expected_whole
+            {
+                return Err(changed_after_scan(p));
+            }
+        }
+        if !header_written {
+            write_frame(stream, &header.encode()).await?;
+            header_written = true;
+        }
         let idx = u32::try_from(i).map_err(|_| Error::Protocol("chunk index"))?;
         let ct = cipher.seal(idx, last, slot)?;
         write_frame(stream, &ct).await?;
@@ -967,7 +1162,8 @@ async fn receive_stream(
     total: u64,
     progress: Progress,
     abandoned: Arc<std::sync::atomic::AtomicBool>,
-) -> Result<(u64, bool)> {
+    pre_publish: Option<PrePublishHook>,
+) -> Result<(u64, Option<PathBuf>)> {
     let header = DataHeader::decode(&expect_frame(&mut stream, 1024).await?)?;
     if header.transfer_id != transfer_id || header.first_chunk != 0 {
         return Err(Error::Protocol("bad data stream header"));
@@ -1073,10 +1269,15 @@ async fn receive_stream(
             let placed = {
                 let (parent, name, tmp) = (parent.clone(), name.to_owned(), tmp_path.clone());
                 // Placing cannot be aborted once it runs, so it checks first
-                // whether the receive was given up meanwhile.
+                // whether the receive was given up meanwhile and runs any
+                // pre-publish hook (such as macOS Gatekeeper quarantine) on
+                // the staged `.part` file before publishing it at the final path.
                 tokio::task::spawn_blocking(move || {
                     if abandoned.load(Ordering::SeqCst) {
                         return Err(Error::Stopped);
+                    }
+                    if let Some(hook) = pre_publish {
+                        hook(&tmp).map_err(Error::Io)?;
                     }
                     place_no_clobber(&tmp, &parent, &name)
                 })
@@ -1085,13 +1286,13 @@ async fn receive_stream(
             };
             // Placing moved or linked the file away; whatever is left at
             // the temporary path is removed by the guard.
-            placed?;
+            let actual_path = placed?;
             part.keep = !tmp_path.exists();
-            Ok((index, true))
+            Ok((index, Some(actual_path)))
         }
         Ok(false) => {
             drop(file);
-            Ok((index, false))
+            Ok((index, None))
         }
         Err(e) => {
             drop(file);
@@ -1261,11 +1462,29 @@ async fn read_text(
 /// offered this way is saved as the file it also is.
 pub async fn accept(
     conn: &quinn::Connection,
+    chan: SecureChannel,
+    offer: VerifiedOffer,
+    dest: &Path,
+    progress: Progress,
+    stop: &Stop,
+) -> Result<ReceiveReport> {
+    accept_with_hook(conn, chan, offer, dest, progress, stop, None).await
+}
+
+/// Like [`accept`], invoking `pre_publish` on every newly created destination
+/// directory and every verified staged `.part` file *before* atomic placement.
+///
+/// [`ReceiveReport::placed`] is populated strictly from successful placements
+/// using the actual paths returned by no-clobber placement (never planned names
+/// or failed entries).
+pub async fn accept_with_hook(
+    conn: &quinn::Connection,
     mut chan: SecureChannel,
     offer: VerifiedOffer,
     dest: &Path,
     progress: Progress,
     stop: &Stop,
+    pre_publish: Option<PrePublishHook>,
 ) -> Result<ReceiveReport> {
     let resolved = check_destination(dest)?;
     let dest = resolved.as_path();
@@ -1312,6 +1531,7 @@ pub async fn accept(
 
     let mut targets: Vec<Option<Target>> = Vec::with_capacity(offer.paths.len());
     let mut wanted = Vec::new();
+    let mut top_dirs_with_files: HashSet<PathBuf> = HashSet::new();
     let mut created = CreatedDirs {
         dirs: Vec::new(),
         keep: false,
@@ -1329,9 +1549,17 @@ pub async fn accept(
                 && make_dir(&path)?
             {
                 created.dirs.push(path.clone());
+                if let Some(hook) = &pre_publish {
+                    hook(&path).map_err(Error::Io)?;
+                }
             }
         }
         if entry.kind == EntryKind::File {
+            if let Some(top_seg) = safe.segments().first()
+                && safe.segments().len() > 1
+            {
+                top_dirs_with_files.insert(dest.join(rename_top(top_seg)));
+            }
             wanted.push((i as u64, Vec::new()));
             targets.push(Some(Target {
                 entry: entry.clone(),
@@ -1358,7 +1586,7 @@ pub async fn accept(
     let claimed = Arc::new(std::sync::Mutex::new(HashSet::new()));
     let done = Arc::new(AtomicU64::new(0));
     let permits = Arc::new(Semaphore::new(PARALLEL_STREAMS));
-    let (result_tx, mut result_rx) = mpsc::channel::<Result<(u64, bool)>>(16);
+    let (result_tx, mut result_rx) = mpsc::channel::<Result<(u64, Option<PathBuf>)>>(16);
 
     // Control messages from the sender (a cancel) arrive on their own task.
     let SecureChannel {
@@ -1375,9 +1603,7 @@ pub async fn accept(
     let mut streams = tokio::task::JoinSet::new();
 
     let mut report = ReceiveReport::default();
-    for (_, to) in &renames {
-        report.placed.push(dest.join(to));
-    }
+    let mut placed_files: Vec<(u64, PathBuf)> = Vec::new();
     let mut pending = wanted.len();
     let mut last_activity = tokio::time::Instant::now();
     let done_at_check = Arc::clone(&done);
@@ -1407,16 +1633,29 @@ pub async fn accept(
                 stream = conn.accept_uni() => {
                     let stream = stream?;
                     let tx = result_tx.clone();
-                    let (targets, claimed, ck, done, progress, permits, abandoned) = (
+                    let (targets, claimed, ck, done, progress, permits, abandoned, pre_publish) = (
                         targets.clone(), claimed.clone(), offer.content_key.clone(),
                         done.clone(), progress.clone(), permits.clone(), abandoned.clone(),
+                        pre_publish.clone(),
                     );
                     // The permit is waited for inside the task, so this loop
                     // keeps hearing stops, cancels and the inactivity timer.
                     streams.spawn(async move {
                         let r = match permits.acquire_owned().await {
                             Ok(_permit) => {
-                                receive_stream(stream, targets, claimed, ck, transfer_id, done, total, progress, abandoned).await
+                                receive_stream(
+                                    stream,
+                                    targets,
+                                    claimed,
+                                    ck,
+                                    transfer_id,
+                                    done,
+                                    total,
+                                    progress,
+                                    abandoned,
+                                    pre_publish,
+                                )
+                                .await
                             }
                             Err(_) => Err(Error::Protocol("semaphore closed")),
                         };
@@ -1427,14 +1666,23 @@ pub async fn accept(
                 }
                 Some(r) = result_rx.recv() => {
                     last_activity = tokio::time::Instant::now();
-                    let (index, ok) = match r {
-                    Ok(v) => v,
-                    // A stream can break because the sender stopped; its
-                    // cancel may still be on the way on the control stream.
-                    Err(e) => return Err(cancel_or(e, &mut ctl_rx).await),
-                };
-                    if ok { report.files_ok = report.files_ok.saturating_add(1); }
-                    else { report.files_failed = report.files_failed.saturating_add(1); }
+                    let (index, placed_path) = match r {
+                        Ok(v) => v,
+                        // A stream can break because the sender stopped; its
+                        // cancel may still be on the way on the control stream.
+                        Err(e) => return Err(cancel_or(e, &mut ctl_rx).await),
+                    };
+                    let ok = match placed_path {
+                        Some(actual) => {
+                            report.files_ok = report.files_ok.saturating_add(1);
+                            placed_files.push((index, actual));
+                            true
+                        }
+                        None => {
+                            report.files_failed = report.files_failed.saturating_add(1);
+                            false
+                        }
+                    };
                     send_control(&mut sealer, &mut send,
                         &Control::EntryDone { transfer_id, index, ok }).await?;
                     pending = pending.saturating_sub(1);
@@ -1475,6 +1723,44 @@ pub async fn accept(
         return Err(e);
     }
     created.keep = true;
+    placed_files.sort_by_key(|(idx, _)| *idx);
+    let mut top_dirs_with_ok_files: HashSet<PathBuf> = HashSet::new();
+    let mut top_level_files: std::collections::HashMap<String, PathBuf> =
+        std::collections::HashMap::new();
+    for (idx, actual) in placed_files {
+        let Some(safe) = usize::try_from(idx).ok().and_then(|i| offer.paths.get(i)) else {
+            continue;
+        };
+        if safe.segments().len() == 1 {
+            if let Some(orig) = safe.segments().first() {
+                top_level_files.insert(orig.clone(), actual);
+            }
+        } else if let Some(top_seg) = safe.segments().first() {
+            top_dirs_with_ok_files.insert(dest.join(rename_top(top_seg)));
+        }
+    }
+    let created_top_dirs: HashSet<PathBuf> = created
+        .dirs
+        .iter()
+        .filter(|dir| dir.parent() == Some(dest))
+        .cloned()
+        .collect();
+    let mut seen_placed: HashSet<PathBuf> = HashSet::new();
+    for (from, to) in &renames {
+        if let Some(actual) = top_level_files.get(from) {
+            if seen_placed.insert(actual.clone()) {
+                report.placed.push(actual.clone());
+            }
+            continue;
+        }
+        let dir = dest.join(to);
+        if created_top_dirs.contains(&dir)
+            && (!top_dirs_with_files.contains(&dir) || top_dirs_with_ok_files.contains(&dir))
+            && seen_placed.insert(dir.clone())
+        {
+            report.placed.push(dir);
+        }
+    }
     report.bytes = done.load(Ordering::Relaxed);
     let _ = send.finish();
     // Wait briefly for the sender to close, so our last messages arrive.
@@ -2020,5 +2306,501 @@ mod tests {
         // The probe leaves nothing behind.
         assert_eq!(std::fs::read_dir(&real).unwrap().count(), 0);
         std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[tokio::test]
+    async fn pre_publish_hook_runs_before_placement_and_reports_actual_no_clobber_path() {
+        let (sender, receiver) =
+            crate::transport::testing::over_slow_relay(Duration::from_millis(1)).await;
+        let (schan, mut rchan, skeys, scert) = secure_pair(&sender, &receiver).await;
+        let dest = std::env::temp_dir().join(format!("td-prepub-ok-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dest);
+        std::fs::create_dir_all(&dest).unwrap();
+
+        let payload = b"verified-transfer-bytes";
+        let entries = vec![bytes_entry(
+            &["report.txt"],
+            payload,
+            *blake3::hash(payload).as_bytes(),
+        )];
+        let send = {
+            let sender = sender.clone();
+            tokio::spawn(async move {
+                send_files(
+                    &sender,
+                    schan,
+                    &skeys,
+                    entries,
+                    false,
+                    Arc::new(|_, _| {}),
+                    &Stop::new(),
+                )
+                .await
+            })
+        };
+
+        let offer = receive_offer(&mut rchan, &scert).await.unwrap();
+        let seen_staged = Arc::new(std::sync::Mutex::new(Vec::<PathBuf>::new()));
+        let seen_clone = Arc::clone(&seen_staged);
+        let dest_clone = dest.clone();
+        let hook: PrePublishHook = Arc::new(move |staged: &Path| {
+            let name = staged
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or_default();
+            assert!(
+                name.starts_with(".totaldrop-") && name.ends_with(".part"),
+                "pre_publish must run on staged .part file, got {staged:?}"
+            );
+            assert!(
+                !dest_clone.join("report.txt").exists(),
+                "final path must not exist before pre_publish finishes"
+            );
+            seen_clone.lock().unwrap().push(staged.to_path_buf());
+            // Simulate a concurrent process creating the planned destination name
+            // right before placement so no-clobber picks `report (2).txt`.
+            std::fs::write(dest_clone.join("report.txt"), b"unrelated")?;
+            Ok(())
+        });
+
+        let report = accept_with_hook(
+            &receiver,
+            rchan,
+            offer,
+            &dest,
+            Arc::new(|_, _| {}),
+            &Stop::new(),
+            Some(hook),
+        )
+        .await
+        .unwrap();
+        let _ = send.await.unwrap().unwrap();
+
+        assert_eq!(seen_staged.lock().unwrap().len(), 1);
+        assert_eq!(report.files_ok, 1);
+        assert_eq!(report.files_failed, 0);
+        assert_eq!(report.placed, vec![dest.join("report (2).txt")]);
+        assert_eq!(
+            std::fs::read(dest.join("report.txt")).unwrap(),
+            b"unrelated"
+        );
+        assert_eq!(std::fs::read(dest.join("report (2).txt")).unwrap(), payload);
+        let _ = std::fs::remove_dir_all(&dest);
+    }
+
+    #[tokio::test]
+    async fn pre_publish_hook_failure_aborts_without_publishing_file() {
+        let (sender, receiver) =
+            crate::transport::testing::over_slow_relay(Duration::from_millis(1)).await;
+        let (schan, mut rchan, skeys, scert) = secure_pair(&sender, &receiver).await;
+        let dest = std::env::temp_dir().join(format!("td-prepub-fail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dest);
+        std::fs::create_dir_all(&dest).unwrap();
+
+        let payload = b"must-not-publish-untagged";
+        let entries = vec![bytes_entry(
+            &["secret.bin"],
+            payload,
+            *blake3::hash(payload).as_bytes(),
+        )];
+        let send = {
+            let sender = sender.clone();
+            tokio::spawn(async move {
+                send_files(
+                    &sender,
+                    schan,
+                    &skeys,
+                    entries,
+                    false,
+                    Arc::new(|_, _| {}),
+                    &Stop::new(),
+                )
+                .await
+            })
+        };
+
+        let offer = receive_offer(&mut rchan, &scert).await.unwrap();
+        let hook: PrePublishHook = Arc::new(|_staged: &Path| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "simulated ENOTSUP",
+            ))
+        });
+
+        let err = accept_with_hook(
+            &receiver,
+            rchan,
+            offer,
+            &dest,
+            Arc::new(|_, _| {}),
+            &Stop::new(),
+            Some(hook),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, Error::Io(ref e) if e.kind() == std::io::ErrorKind::Unsupported),
+            "expected Unsupported I/O error, got {err:?}"
+        );
+        let _ = send.await;
+        assert_eq!(
+            std::fs::read_dir(&dest).unwrap().count(),
+            0,
+            "destination must stay empty when pre_publish fails"
+        );
+        let _ = std::fs::remove_dir_all(&dest);
+    }
+
+    #[tokio::test]
+    async fn failed_entry_is_omitted_from_report_placed() {
+        let (sender, receiver) =
+            crate::transport::testing::over_slow_relay(Duration::from_millis(1)).await;
+        let (schan, mut rchan, skeys, scert) = secure_pair(&sender, &receiver).await;
+        let dest = std::env::temp_dir().join(format!("td-placed-partial-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dest);
+        std::fs::create_dir_all(&dest).unwrap();
+
+        let good_bytes = b"good-file";
+        let bad_bytes = b"corrupt-file";
+        let entries = vec![
+            bytes_entry(
+                &["good.txt"],
+                good_bytes,
+                *blake3::hash(good_bytes).as_bytes(),
+            ),
+            bytes_entry(&["bad.txt"], bad_bytes, [0xFFu8; 32]),
+        ];
+        let send = {
+            let sender = sender.clone();
+            tokio::spawn(async move {
+                send_files(
+                    &sender,
+                    schan,
+                    &skeys,
+                    entries,
+                    false,
+                    Arc::new(|_, _| {}),
+                    &Stop::new(),
+                )
+                .await
+            })
+        };
+
+        let offer = receive_offer(&mut rchan, &scert).await.unwrap();
+        let report = accept_with_hook(
+            &receiver,
+            rchan,
+            offer,
+            &dest,
+            Arc::new(|_, _| {}),
+            &Stop::new(),
+            None,
+        )
+        .await
+        .unwrap();
+        let _ = send.await.unwrap().unwrap();
+
+        assert_eq!(report.files_ok, 1);
+        assert_eq!(report.files_failed, 1);
+        assert_eq!(report.placed, vec![dest.join("good.txt")]);
+        assert!(!dest.join("bad.txt").exists());
+        let _ = std::fs::remove_dir_all(&dest);
+    }
+
+    #[tokio::test]
+    async fn mixed_offer_reports_top_level_files_and_dirs_excluding_failed_only_dirs() {
+        let (sender, receiver) =
+            crate::transport::testing::over_slow_relay(Duration::from_millis(1)).await;
+        let (schan, mut rchan, skeys, scert) = secure_pair(&sender, &receiver).await;
+        let dest = std::env::temp_dir().join(format!("td-placed-mixed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dest);
+        std::fs::create_dir_all(&dest).unwrap();
+
+        let dir_entry = |path: &[&str]| SourceEntry {
+            entry: Entry {
+                path: path.iter().map(|p| (*p).to_owned()).collect(),
+                kind: EntryKind::Dir,
+                size: 0,
+                hash: None,
+                mtime: None,
+            },
+            source: None,
+        };
+
+        let doc_bytes = b"doc-payload";
+        let top_bytes = b"top-payload";
+        let bad_bytes = b"corrupt-payload";
+        let entries = vec![
+            dir_entry(&["Docs"]),
+            bytes_entry(
+                &["Docs", "a.txt"],
+                doc_bytes,
+                *blake3::hash(doc_bytes).as_bytes(),
+            ),
+            dir_entry(&["Empty"]),
+            dir_entry(&["BadDir"]),
+            bytes_entry(&["BadDir", "corrupt.bin"], bad_bytes, [0xEEu8; 32]),
+            bytes_entry(&["top.txt"], top_bytes, *blake3::hash(top_bytes).as_bytes()),
+            bytes_entry(&["bad.txt"], bad_bytes, [0xFFu8; 32]),
+        ];
+        let send = {
+            let sender = sender.clone();
+            tokio::spawn(async move {
+                send_files(
+                    &sender,
+                    schan,
+                    &skeys,
+                    entries,
+                    false,
+                    Arc::new(|_, _| {}),
+                    &Stop::new(),
+                )
+                .await
+            })
+        };
+
+        let offer = receive_offer(&mut rchan, &scert).await.unwrap();
+        let report = accept_with_hook(
+            &receiver,
+            rchan,
+            offer,
+            &dest,
+            Arc::new(|_, _| {}),
+            &Stop::new(),
+            None,
+        )
+        .await
+        .unwrap();
+        let _ = send.await.unwrap().unwrap();
+
+        assert_eq!(report.files_ok, 2);
+        assert_eq!(report.files_failed, 2);
+        assert_eq!(
+            report.placed,
+            vec![dest.join("Docs"), dest.join("Empty"), dest.join("top.txt")]
+        );
+        assert!(dest.join("Docs").join("a.txt").is_file());
+        assert!(dest.join("Empty").is_dir());
+        assert!(dest.join("top.txt").is_file());
+        assert!(!dest.join("BadDir").join("corrupt.bin").exists());
+        assert!(!dest.join("bad.txt").exists());
+        let _ = std::fs::remove_dir_all(&dest);
+    }
+
+    #[tokio::test]
+    async fn same_length_modification_after_scan_sends_zero_bytes() {
+        let (sender, receiver) =
+            crate::transport::testing::over_slow_relay(Duration::from_millis(1)).await;
+        let dir = std::env::temp_dir().join(format!("td-toctou-same-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("note.txt");
+        std::fs::write(&src, b"approved-content").unwrap();
+
+        let (mut entries, _) = scan(std::slice::from_ref(&src)).unwrap();
+        let scanned = entries.remove(0);
+
+        // Overwrite in-place with different bytes of the exact same length (preserving inode).
+        {
+            use std::io::Write as _;
+            let mut f = std::fs::OpenOptions::new().write(true).open(&src).unwrap();
+            f.write_all(b"SECRET!!-payload").unwrap();
+            f.flush().unwrap();
+        }
+
+        let ck = ContentKey::generate().unwrap();
+        let done = Arc::new(AtomicU64::new(0));
+        let rx_task = tokio::spawn(async move {
+            let mut stream = receiver.accept_uni().await.ok()?;
+            let mut frames = Vec::new();
+            while let Ok(Some(frame)) = read_frame(&mut stream, MAX_FRAME).await {
+                frames.push(frame);
+            }
+            Some(frames)
+        });
+
+        let err = send_entry_until_stopped(
+            sender.clone(),
+            Stop::new(),
+            Arc::new(Semaphore::new(1)),
+            scanned.source.unwrap(),
+            scanned.entry,
+            0,
+            ck,
+            [2; 16],
+            done.clone(),
+        )
+        .await
+        .unwrap_err();
+        sender.close(0u32.into(), b"failed");
+
+        assert!(
+            matches!(err, Error::Io(ref e) if e.to_string().ends_with(crate::error::CHANGED_AFTER_SCAN)),
+            "expected CHANGED_AFTER_SCAN error, got {err:?}"
+        );
+        assert_eq!(done.load(Ordering::Relaxed), 0);
+        let received = rx_task.await.unwrap().unwrap_or_default();
+        assert!(
+            received.is_empty(),
+            "modified file must not transmit any header or payload frames"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn mid_file_same_length_modification_blocks_modified_chunk_disclosure() {
+        let (sender, receiver) =
+            crate::transport::testing::over_slow_relay(Duration::from_millis(1)).await;
+        let dir = std::env::temp_dir().join(format!("td-toctou-mid-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("multi.bin");
+        let tail_len = 1024usize;
+        let mut original = vec![0x11u8; CHUNK_SIZE];
+        original.extend(std::iter::repeat_n(0x22u8, tail_len));
+        std::fs::write(&src, &original).unwrap();
+
+        let (mut entries, _) = scan(std::slice::from_ref(&src)).unwrap();
+        let scanned = entries.remove(0);
+
+        // Mutate only chunk 1 in-place while preserving exact length, inode, and chunk 0.
+        {
+            use std::io::{Seek as _, SeekFrom, Write as _};
+            let mut f = std::fs::OpenOptions::new().write(true).open(&src).unwrap();
+            f.seek(SeekFrom::Start(limits::CHUNK_SIZE)).unwrap();
+            f.write_all(&vec![0x99u8; tail_len]).unwrap();
+            f.flush().unwrap();
+        }
+
+        let ck = ContentKey::generate().unwrap();
+        let tid = [3u8; 16];
+        let done = Arc::new(AtomicU64::new(0));
+        let rx_ck = ck.clone();
+        let rx_task = tokio::spawn(async move {
+            let mut stream = receiver.accept_uni().await.unwrap();
+            let mut decrypted_chunks = Vec::new();
+            let mut saw_error = false;
+            let cipher = EntryCipher::new(&rx_ck, &tid, 0);
+            match read_frame(&mut stream, 1024).await {
+                Ok(Some(hdr_bytes)) => {
+                    let _hdr = DataHeader::decode(&hdr_bytes).unwrap();
+                    let mut idx = 0u32;
+                    loop {
+                        match read_frame(&mut stream, MAX_FRAME).await {
+                            Ok(Some(ct)) => {
+                                let pt = cipher
+                                    .open(idx, false, &ct)
+                                    .or_else(|_| cipher.open(idx, true, &ct))
+                                    .unwrap();
+                                decrypted_chunks.push(pt);
+                                idx = idx.saturating_add(1);
+                            }
+                            Ok(None) => break,
+                            Err(_) => {
+                                saw_error = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                Ok(None) => {}
+                Err(_) => saw_error = true,
+            }
+            (decrypted_chunks, saw_error)
+        });
+
+        let err = send_entry_until_stopped(
+            sender.clone(),
+            Stop::new(),
+            Arc::new(Semaphore::new(1)),
+            scanned.source.unwrap(),
+            scanned.entry,
+            0,
+            ck,
+            tid,
+            done.clone(),
+        )
+        .await
+        .unwrap_err();
+        let (decrypted_chunks, saw_error) = rx_task.await.unwrap();
+        sender.close(0u32.into(), b"failed");
+
+        assert!(
+            saw_error,
+            "receiver must observe stream failure/reset when chunk 1 changed after scan"
+        );
+        assert!(
+            decrypted_chunks.len() <= 1,
+            "modified chunk 1 must never be transmitted (received {} chunks)",
+            decrypted_chunks.len()
+        );
+        for chunk in &decrypted_chunks {
+            assert_eq!(chunk, &vec![0x11u8; CHUNK_SIZE]);
+        }
+
+        assert!(
+            matches!(err, Error::Io(ref e) if e.to_string().ends_with(crate::error::CHANGED_AFTER_SCAN)),
+            "expected CHANGED_AFTER_SCAN error, got {err:?}"
+        );
+        assert_eq!(done.load(Ordering::Relaxed), limits::CHUNK_SIZE);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn symlink_swap_after_scan_is_rejected_without_sending_bytes() {
+        let (sender, receiver) =
+            crate::transport::testing::over_slow_relay(Duration::from_millis(1)).await;
+        let dir = std::env::temp_dir().join(format!("td-toctou-sym-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("public.txt");
+        let secret = dir.join("secret.txt");
+        std::fs::write(&src, b"original").unwrap();
+        std::fs::write(&secret, b"s3cr3t!!").unwrap();
+
+        let (mut entries, _) = scan(std::slice::from_ref(&src)).unwrap();
+        let scanned = entries.remove(0);
+
+        std::fs::remove_file(&src).unwrap();
+        std::os::unix::fs::symlink(&secret, &src).unwrap();
+
+        let ck = ContentKey::generate().unwrap();
+        let done = Arc::new(AtomicU64::new(0));
+        let rx_task = tokio::spawn(async move {
+            let mut stream = receiver.accept_uni().await.ok()?;
+            let mut frames = Vec::new();
+            while let Ok(Some(frame)) = read_frame(&mut stream, MAX_FRAME).await {
+                frames.push(frame);
+            }
+            Some(frames)
+        });
+
+        let err = send_entry_until_stopped(
+            sender.clone(),
+            Stop::new(),
+            Arc::new(Semaphore::new(1)),
+            scanned.source.unwrap(),
+            scanned.entry,
+            0,
+            ck,
+            [4; 16],
+            done.clone(),
+        )
+        .await
+        .unwrap_err();
+        sender.close(0u32.into(), b"failed");
+
+        assert!(
+            matches!(err, Error::Io(ref e) if e.to_string().ends_with(crate::error::CHANGED_AFTER_SCAN)),
+            "expected CHANGED_AFTER_SCAN error, got {err:?}"
+        );
+        assert_eq!(done.load(Ordering::Relaxed), 0);
+        let received = rx_task.await.unwrap().unwrap_or_default();
+        assert!(
+            received.is_empty(),
+            "symlink-swapped file must not transmit any frames"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
