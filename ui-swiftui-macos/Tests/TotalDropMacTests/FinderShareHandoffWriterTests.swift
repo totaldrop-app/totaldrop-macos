@@ -800,4 +800,72 @@ struct FinderShareHandoffWriterTests {
         // Existing valid handoff.json must remain intact after all failed attempts.
         #expect(try String(contentsOf: expectedFile, encoding: .utf8) == "{\"retry\":true}")
     }
+
+    @Test("Creates missing nested Application Support base directory with 0700 and 0600 permissions")
+    func createsMissingNestedAppSupportBase() throws {
+        let fm = FileManager.default
+        let root = try makeTempRoot()
+        defer { try? fm.removeItem(at: root) }
+
+        let nestedBase = root
+            .appendingPathComponent("missing-parent", isDirectory: true)
+            .appendingPathComponent("Application Support", isDirectory: true)
+        #expect(!fm.fileExists(atPath: nestedBase.path))
+
+        let payload = "{\"firstRun\":true}"
+        let writtenURL = try #require(
+            FinderShareHandoffWriter.writeHandoffEnvelopeReturningURL(
+                payload,
+                groupContainerURL: nil,
+                appSupportURL: nestedBase
+            )
+        )
+
+        let expectedDir = nestedBase.appendingPathComponent("TotalDrop", isDirectory: true)
+        let expectedFile = expectedDir.appendingPathComponent("handoff.json", isDirectory: false)
+        #expect(writtenURL == expectedFile)
+        #expect(fileType(of: nestedBase.path) == S_IFDIR)
+        #expect(posixMode(of: nestedBase.path) == 0o700)
+        #expect(fileType(of: expectedDir.path) == S_IFDIR)
+        #expect(posixMode(of: expectedDir.path) == 0o700)
+        #expect(fileType(of: expectedFile.path) == S_IFREG)
+        #expect(posixMode(of: expectedFile.path) == 0o600)
+        #expect(try String(contentsOf: expectedFile, encoding: .utf8) == payload)
+        #expect(remainingTempFiles(in: expectedDir).isEmpty)
+    }
+
+    @Test("Rejects symlinked Application Support base directory without writing to symlink target")
+    func rejectsSymlinkAppSupportBase() throws {
+        let fm = FileManager.default
+        let root = try makeTempRoot()
+        defer { try? fm.removeItem(at: root) }
+
+        let decoyTarget = root.appendingPathComponent("decoy-app-support", isDirectory: true)
+        let appSupportLink = root.appendingPathComponent("app-support-link", isDirectory: true)
+        try fm.createDirectory(at: decoyTarget, withIntermediateDirectories: true)
+        try fm.createSymbolicLink(at: appSupportLink, withDestinationURL: decoyTarget)
+
+        let writtenURL = FinderShareHandoffWriter.writeHandoffEnvelopeReturningURL(
+            "{\"blocked\":true}",
+            groupContainerURL: nil,
+            appSupportURL: appSupportLink
+        )
+
+        #expect(writtenURL == nil)
+        #expect(!fm.fileExists(atPath: decoyTarget.appendingPathComponent("TotalDrop").path))
+
+        // Dangling symlink must return ELOOP (not ENOENT) so createDirectory is never invoked.
+        let missingTarget = root.appendingPathComponent("missing-decoy", isDirectory: true)
+        let danglingLink = root.appendingPathComponent("dangling-app-support-link", isDirectory: true)
+        try fm.createSymbolicLink(at: danglingLink, withDestinationURL: missingTarget)
+
+        let danglingResult = FinderShareHandoffWriter.writeHandoffEnvelopeReturningURL(
+            "{\"blocked\":true}",
+            groupContainerURL: nil,
+            appSupportURL: danglingLink
+        )
+
+        #expect(danglingResult == nil)
+        #expect(!fm.fileExists(atPath: missingTarget.path))
+    }
 }
