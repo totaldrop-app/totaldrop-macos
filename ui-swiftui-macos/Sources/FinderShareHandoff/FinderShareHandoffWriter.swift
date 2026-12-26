@@ -7,7 +7,8 @@ import Foundation
 /// Atomic `0600` handoff envelope writer shared by `FinderShareExtension` and unit tests.
 ///
 /// Prefers the App Group container only when it exists as a real directory (not a symlink)
-/// and is writable/searchable; otherwise falls back to Application Support.
+/// and is writable/searchable; otherwise falls back to Application Support, which is also
+/// opened with `O_NOFOLLOW` so a symlinked base directory is rejected.
 public enum FinderShareHandoffWriter {
     /// Security application group identifier shared with the host macOS app.
     public static let appGroupIdentifier = "group.app.totaldrop.mac"
@@ -78,6 +79,8 @@ public enum FinderShareHandoffWriter {
 
     /// Writes `envelopeJSON` atomically to the shared App Group container when it exists
     /// as a writable non-symlink directory, otherwise falls back to Application Support.
+    /// Both candidate base directories are opened with `O_NOFOLLOW`, so a symlink at either
+    /// path is rejected (returning `false` if no valid non-symlink candidate remains).
     public static func writeHandoffEnvelope(
         _ envelopeJSON: String,
         groupContainerURL: URL? = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroupIdentifier),
@@ -92,6 +95,8 @@ public enum FinderShareHandoffWriter {
     }
 
     /// Writes `envelopeJSON` atomically and returns the destination `handoff.json` URL on success.
+    /// Both candidate base directories are opened with `O_NOFOLLOW`, rejecting a symlink at the
+    /// final path component (returning `nil` if no valid non-symlink candidate remains).
     public static func writeHandoffEnvelopeReturningURL(
         _ envelopeJSON: String,
         groupContainerURL: URL? = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroupIdentifier),
