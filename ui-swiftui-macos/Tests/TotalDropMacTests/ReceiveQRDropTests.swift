@@ -266,7 +266,89 @@ struct ReceiveQRDropTests {
         #expect(model.transientBanner == model.t("receiveQrNotFound", fallback: "There is no TotalDrop code in that image."))
     }
 
+    @Test("MacAppModel re-announces identical repeated banners for VoiceOver without announcing clears")
+    @MainActor
+    func repeatedTransientBannerReannouncesInVoiceOver() {
+        let suite = "app.totaldrop.mac.tests.\(UUID().uuidString)"
+        let store = MacSettingsStore(suiteName: suite)
+        store.resetAll()
+        defer { store.resetAll() }
+
+        var announcements: [String] = []
+        let model = MacAppModel(
+            bridge: MockSessionBridge(),
+            settingsStore: store,
+            preferredLanguages: ["en-US"],
+            numericLocale: "en_US",
+            announceBanner: { announcements.append($0) }
+        )
+
+        let qrNotFound = model.t("receiveQrNotFound", fallback: "There is no TotalDrop code in that image.")
+        model.transientBanner = qrNotFound
+        model.transientBanner = qrNotFound
+        #expect(announcements == [qrNotFound, qrNotFound])
+
+        let emptyClipboard = model.t("sendClipboardEmpty", fallback: "The clipboard holds no text.")
+        model.transientBanner = emptyClipboard
+        model.transientBanner = emptyClipboard
+        #expect(announcements == [qrNotFound, qrNotFound, emptyClipboard, emptyClipboard])
+
+        model.transientBanner = nil
+        model.transientBanner = ""
+        #expect(announcements.count == 4)
+
+        let gen = model.beginQRImport()
+        #expect(model.transientBanner == nil)
+        #expect(announcements.count == 4)
+        #expect(!model.completeQRImport(generation: gen, payloads: []))
+        #expect(announcements.count == 5)
+        #expect(announcements.last == qrNotFound)
+    }
+
+    @Test("ReceiveView scales QR pixel budget down for 16-bit and 32-bit float images")
+    func receiveViewEnforcesBitDepthPixelBudget() throws {
+        // 16-bit grayscale PNG: bytesPerSample = 2 -> effective cap = maxPixels / 2.
+        let small16 = try #require(Self.makeBlankGrayPNG(width: 256, height: 256, bitsPerComponent: 16))
+        let small16Meta = try #require(Self.readImageMetadata(from: small16))
+        #expect(small16Meta.depth == 16)
+        #expect(ReceiveView.validateQRImageDimensions(data: small16))
+
+        let exact16 = try #require(Self.makeBlankGrayPNG(width: 500, height: 500, bitsPerComponent: 16))
+        let exact16Meta = try #require(Self.readImageMetadata(from: exact16))
+        #expect(exact16Meta.width == 500 && exact16Meta.height == 500 && exact16Meta.depth == 16)
+        #expect(ReceiveView.validateQRImageDimensions(data: exact16, maxPixels: 500_000))
+
+        let over16 = try #require(Self.makeBlankGrayPNG(width: 501, height: 500, bitsPerComponent: 16))
+        let over16Meta = try #require(Self.readImageMetadata(from: over16))
+        #expect(over16Meta.width == 501 && over16Meta.height == 500 && over16Meta.depth == 16)
+        #expect(!ReceiveView.validateQRImageDimensions(data: over16, maxPixels: 500_000))
+
+        try autoreleasepool {
+            let highRes16 = try #require(Self.makeBlankGrayPNG(width: 8_192, height: 6_103, bitsPerComponent: 16))
+            let highRes16Meta = try #require(Self.readImageMetadata(from: highRes16))
+            #expect(highRes16Meta.width == 8_192 && highRes16Meta.height == 6_103 && highRes16Meta.depth == 16)
+            #expect(!ReceiveView.validateQRImageDimensions(data: highRes16))
+            #expect(ReceiveView.decodeQRPayloads(from: highRes16).isEmpty)
+        }
+
+        // 32-bit float grayscale TIFF: bytesPerSample = 4 -> effective cap = maxPixels / 4.
+        let smallFloat32 = try #require(Self.makeBlankGrayFloat32TIFF(width: 256, height: 256))
+        let smallFloat32Meta = try #require(Self.readImageMetadata(from: smallFloat32))
+        #expect(smallFloat32Meta.depth == 32)
+        #expect(ReceiveView.validateQRImageDimensions(data: smallFloat32))
+
+        let overFloat32 = try #require(Self.makeBlankGrayFloat32TIFF(width: 400, height: 400))
+        let overFloat32Meta = try #require(Self.readImageMetadata(from: overFloat32))
+        #expect(overFloat32Meta.width == 400 && overFloat32Meta.height == 400 && overFloat32Meta.depth == 32)
+        #expect(!ReceiveView.validateQRImageDimensions(data: overFloat32, maxPixels: 500_000))
+    }
+
     private static func readImageDimensions(from data: Data) -> (width: Int, height: Int)? {
+        guard let meta = readImageMetadata(from: data) else { return nil }
+        return (width: meta.width, height: meta.height)
+    }
+
+    private static func readImageMetadata(from data: Data) -> (width: Int, height: Int, depth: Int?)? {
         let sourceOptions: [CFString: Any] = [
             kCGImageSourceShouldCache: false,
             kCGImageSourceShouldCacheImmediately: false,
@@ -283,15 +365,16 @@ struct ReceiveQRDropTests {
         else {
             return nil
         }
-        return (width: width, height: height)
+        let depth = (properties[kCGImagePropertyDepth] as? NSNumber)?.intValue
+        return (width: width, height: height, depth: depth)
     }
 
-    private static func makeBlankGrayPNG(width: Int, height: Int) -> Data? {
+    private static func makeBlankGrayPNG(width: Int, height: Int, bitsPerComponent: Int = 8) -> Data? {
         guard let ctx = CGContext(
             data: nil,
             width: width,
             height: height,
-            bitsPerComponent: 8,
+            bitsPerComponent: bitsPerComponent,
             bytesPerRow: 0,
             space: CGColorSpaceCreateDeviceGray(),
             bitmapInfo: CGImageAlphaInfo.none.rawValue
@@ -300,14 +383,35 @@ struct ReceiveQRDropTests {
         }
         ctx.setFillColor(gray: 1, alpha: 1)
         ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
-        return ctx.makeImage().flatMap(encodeCGImageAsPNG)
+        return ctx.makeImage().flatMap { encodeCGImage($0, as: UTType.png.identifier as CFString) }
+    }
+
+    private static func makeBlankGrayFloat32TIFF(width: Int, height: Int) -> Data? {
+        guard let ctx = CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 32,
+            bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceGray(),
+            bitmapInfo: CGBitmapInfo.floatComponents.rawValue | CGImageAlphaInfo.none.rawValue
+        ) else {
+            return nil
+        }
+        ctx.setFillColor(gray: 1, alpha: 1)
+        ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        return ctx.makeImage().flatMap { encodeCGImage($0, as: UTType.tiff.identifier as CFString) }
     }
 
     private static func encodeCGImageAsPNG(_ image: CGImage) -> Data? {
+        encodeCGImage(image, as: UTType.png.identifier as CFString)
+    }
+
+    private static func encodeCGImage(_ image: CGImage, as typeIdentifier: CFString) -> Data? {
         let data = NSMutableData()
         guard let dest = CGImageDestinationCreateWithData(
             data,
-            UTType.png.identifier as CFString,
+            typeIdentifier,
             1,
             nil
         ) else {

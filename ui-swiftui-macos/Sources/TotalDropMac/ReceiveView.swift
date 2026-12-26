@@ -607,8 +607,9 @@ public struct ReceiveView: View {
         return readAllBytesBounded(fd: fd, maxBytes: maxBytes, reserveHint: Int(st.st_size))
     }
 
-    /// Validates image dimensions via ImageIO metadata only (no pixel decoding)
-    /// to reject decompression bombs before invoking Vision.
+    /// Validates image dimensions and sample bit depth via ImageIO metadata only (no pixel decoding)
+    /// to reject decompression bombs before invoking Vision. Higher sample depths (e.g., 10-bit HEIC,
+    /// 16-bit RGBA PNG, 32-bit float TIFF) scale the effective pixel budget down proportionally.
     nonisolated static func validateQRImageDimensions(
         data: Data,
         maxDimension: Int = maxQRImageDimension,
@@ -644,10 +645,31 @@ public struct ReceiveView: View {
         else {
             return false
         }
+        let bytesPerSample: Int
+        if let rawDepthValue = properties[kCGImagePropertyDepth] {
+            guard let rawDepth = rawDepthValue as? NSNumber,
+                  CFGetTypeID(rawDepth) != CFBooleanGetTypeID()
+            else {
+                return false
+            }
+            let depthDouble = rawDepth.doubleValue
+            guard depthDouble.isFinite,
+                  depthDouble > 0,
+                  depthDouble == depthDouble.rounded(.towardZero),
+                  depthDouble <= 64
+            else {
+                return false
+            }
+            bytesPerSample = (Int(depthDouble) + 7) / 8
+        } else {
+            bytesPerSample = 1
+        }
         let width = Int(widthDouble)
         let height = Int(heightDouble)
         let (pixelCount, overflow) = width.multipliedReportingOverflow(by: height)
-        return !overflow && pixelCount > 0 && pixelCount <= maxPixels
+        guard !overflow, pixelCount > 0 else { return false }
+        let (weightedPixels, weightedOverflow) = pixelCount.multipliedReportingOverflow(by: bytesPerSample)
+        return !weightedOverflow && weightedPixels > 0 && weightedPixels <= maxPixels
     }
 
     /// Decodes all QR payloads from `imageData` after validating header dimensions.

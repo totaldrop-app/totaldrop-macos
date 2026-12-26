@@ -235,7 +235,12 @@ public final class MacAppModel {
             }
         }
     }
-    public var transientBanner: String?
+    public var transientBanner: String? {
+        didSet {
+            guard !isInitializing, let banner = transientBanner, !banner.isEmpty else { return }
+            announceBanner(banner)
+        }
+    }
 
     // Network, privacy, destination, and locale settings persisted in macOS UserDefaults.
     public var rendezvousServer: String
@@ -266,6 +271,7 @@ public final class MacAppModel {
     private let systemPreferredLanguages: [String]
     private let numericLocale: String?
     private let stopNoticeGraceDuration: Duration
+    private let announceBanner: @MainActor (String) -> Void
     private let sleepAssertion = MacSleepAssertion()
     private let securityScopes = SecurityScopeTracker()
     private var activeSessionHandle: UInt64?
@@ -290,7 +296,8 @@ public final class MacAppModel {
         preferredLanguages: [String] = Locale.preferredLanguages,
         numericLocale: String? = Locale.current.identifier,
         stopNoticeGraceDuration: Duration = .seconds(2),
-        launchAtLoginController: any MacLaunchAtLoginControlling = LiveMacLaunchAtLoginController()
+        launchAtLoginController: any MacLaunchAtLoginControlling = LiveMacLaunchAtLoginController(),
+        announceBanner: (@MainActor (String) -> Void)? = nil
     ) {
         self.bridge = bridge
         self.settingsStore = settingsStore
@@ -303,6 +310,11 @@ public final class MacAppModel {
         self.systemPreferredLanguages = baseLanguages
         self.numericLocale = numericLocale
         self.stopNoticeGraceDuration = stopNoticeGraceDuration
+        self.announceBanner = announceBanner ?? { message in
+            if NSApp != nil {
+                AccessibilityNotification.Announcement(message).post()
+            }
+        }
 
         let persisted = settingsStore.load()
         self.rendezvousServer = persisted.rendezvousServer
@@ -796,8 +808,8 @@ public final class MacAppModel {
         return res.displayCode
     }
 
-    /// Advances the QR import generation, cancels any previous decode task, clears any prior
-    /// banner so repeated failures re-announce in VoiceOver, and returns a single-use token.
+    /// Advances the QR import generation, cancels any previous decode task, clears any stale
+    /// banner from a prior attempt, and returns a single-use token.
     func beginQRImport() -> UInt64 {
         activeQRImportTask?.cancel()
         activeQRImportTask = nil
@@ -1597,10 +1609,6 @@ struct MacRootWindowView: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(.thinMaterial)
-            }
-            .onChange(of: model.transientBanner) { _, newBanner in
-                guard let newBanner, !newBanner.isEmpty else { return }
-                AccessibilityNotification.Announcement(newBanner).post()
             }
         }
         .onAppear {
