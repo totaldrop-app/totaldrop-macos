@@ -1,0 +1,19 @@
+version: 2
+updates:
+  # Cargo version updates are deferred until upstream totaldrop cutover completes:
+  # 4 of 6 workspace crates are vendored from totaldrop-app/totaldrop (sharing one
+  # Cargo.lock), so bumps here would duplicate review and be overwritten on resync.
+  # Security advisories remain covered by CI cargo-deny and Dependabot alerts.
+  #
+  # Actions are pinned to commit SHAs; Dependabot keeps SHA and version comments current.
+  # Container image digests used in `run:` steps (reuse, gitleaks) remain manual updates.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    cooldown:
+      default-days: 3
+    groups:
+      actions:
+        patterns: ["*"]
