@@ -24,7 +24,22 @@ if [[ ! -d "${APP_BUNDLE}" ]]; then
 fi
 
 WORK_DIR="$(mktemp -d)"
-trap 'rm -rf "${WORK_DIR}"' EXIT
+HDIUTIL_LOG_FILE=""
+SLEEP_PID=""
+cleanup_work() {
+  if [[ -n "${SLEEP_PID}" ]]; then
+    kill "${SLEEP_PID}" 2>/dev/null || true
+    SLEEP_PID=""
+  fi
+  if [[ -n "${HDIUTIL_LOG_FILE}" ]]; then
+    rm -f "${HDIUTIL_LOG_FILE}"
+    HDIUTIL_LOG_FILE=""
+  fi
+  rm -rf "${WORK_DIR}"
+}
+trap cleanup_work EXIT
+trap 'cleanup_work; exit 130' INT
+trap 'cleanup_work; exit 143' TERM
 
 DMG_STAGING="${WORK_DIR}/dmg-staging"
 PAYLOAD_ROOT="${WORK_DIR}/payload"
@@ -37,12 +52,64 @@ cp -R "${APP_BUNDLE}" "${DMG_STAGING}/TotalDrop.app"
 ln -s /Applications "${DMG_STAGING}/Applications"
 
 rm -f "${DMG_PATH}" "${PKG_PATH}"
-hdiutil create \
-  -volname "TotalDrop" \
-  -srcfolder "${DMG_STAGING}" \
-  -ov \
-  -format UDZO \
-  "${DMG_PATH}"
+create_dmg_with_retry() {
+  local staging_dir="$1"
+  local dmg_path="$2"
+  local label="$3"
+  local max_attempts=3
+  local delay_seconds="${HDIUTIL_RETRY_DELAY_SECONDS:-5}"
+  case "${delay_seconds}" in
+    ""|*[!0123456789]*)
+      echo "error: HDIUTIL_RETRY_DELAY_SECONDS must be a non-negative integer (0-300)" >&2
+      return 1
+      ;;
+  esac
+  delay_seconds="${delay_seconds#"${delay_seconds%%[!0]*}"}"
+  if [[ -z "${delay_seconds}" ]]; then
+    delay_seconds=0
+  fi
+  if [[ "${#delay_seconds}" -gt 3 ]] || [[ "${delay_seconds}" -gt 300 ]]; then
+    echo "error: HDIUTIL_RETRY_DELAY_SECONDS must be a non-negative integer (0-300)" >&2
+    return 1
+  fi
+
+  local attempt=1
+  HDIUTIL_LOG_FILE="$(mktemp "${TMPDIR:-/tmp}/totaldrop-hdiutil.XXXXXX")"
+  while true; do
+    local rc=0
+    hdiutil create \
+      -volname "TotalDrop" \
+      -srcfolder "${staging_dir}" \
+      -ov \
+      -format UDZO \
+      "${dmg_path}" >"${HDIUTIL_LOG_FILE}" 2>&1 || rc=$?
+    if [[ "${rc}" -eq 0 ]]; then
+      cat "${HDIUTIL_LOG_FILE}"
+      rm -f "${HDIUTIL_LOG_FILE}"
+      HDIUTIL_LOG_FILE=""
+      return 0
+    fi
+    cat "${HDIUTIL_LOG_FILE}" >&2
+    if [[ "${attempt}" -lt "${max_attempts}" ]] && LC_ALL=C grep -Fqi "Resource busy" "${HDIUTIL_LOG_FILE}"; then
+      echo "==> [${label}] hdiutil create hit 'Resource busy' (attempt ${attempt}/${max_attempts}); retrying in ${delay_seconds}s" >&2
+      rm -f "${dmg_path}"
+      if [[ "${delay_seconds}" -gt 0 ]]; then
+        sleep "${delay_seconds}" &
+        SLEEP_PID=$!
+        wait "${SLEEP_PID}" || true
+        SLEEP_PID=""
+      fi
+      attempt=$((attempt + 1))
+      delay_seconds=$((delay_seconds * 2))
+      continue
+    fi
+    rm -f "${HDIUTIL_LOG_FILE}"
+    HDIUTIL_LOG_FILE=""
+    return "${rc}"
+  done
+}
+
+create_dmg_with_retry "${DMG_STAGING}" "${DMG_PATH}" "universal"
 
 if [[ -n "${APPLE_DEVELOPER_ID_APPLICATION:-}" ]]; then
   echo "==> [universal] Signing ${DMG_NAME} with Developer ID Application"
