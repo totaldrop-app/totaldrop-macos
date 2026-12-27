@@ -119,9 +119,48 @@ def check_swift_no_crypto_and_beam_drop() -> None:
         fail("ShareViewController.swift must decode camelCase isRtl matching Rust totaldrop_mac_ui_bundle_json")
 
 
+def _parse_workflow_jobs(text: str) -> dict[str, str]:
+    jobs: dict[str, list[str]] = {}
+    in_jobs = False
+    current_job: str | None = None
+    for line in text.splitlines():
+        code = line.split("#", 1)[0].rstrip()
+        stripped = code.strip()
+        if not in_jobs:
+            if re.match(r"^jobs:\s*$", code):
+                in_jobs = True
+            continue
+        if stripped and not line[0].isspace():
+            break
+        m = re.match(r"^  (['\"]?)([A-Za-z0-9_-]+)\1:\s*$", code)
+        if m:
+            current_job = m.group(2)
+            jobs[current_job] = [line]
+            continue
+        if current_job is not None:
+            jobs[current_job].append(line)
+    return {name: "\n".join(lines) for name, lines in jobs.items()}
+
+
+def check_release_workflow_isolation(release_wf: str) -> None:
+    jobs = _parse_workflow_jobs(release_wf)
+    if "build" not in jobs or "sign-and-notarize" not in jobs:
+        fail(".github/workflows/macos-release.yml must separate build and sign-and-notarize jobs")
+    build_code = "\n".join(
+        ln for ln in jobs["build"].splitlines() if not ln.lstrip().startswith("#")
+    )
+    if "secrets." in build_code:
+        fail(".github/workflows/macos-release.yml build job must not access signing/notarization secrets")
+    if not re.search(
+        r"(?m)^\s+environment:\s*['\"]?macos-release['\"]?\s*(?:#.*)?$",
+        jobs["sign-and-notarize"],
+    ):
+        fail(".github/workflows/macos-release.yml sign-and-notarize job must use environment: macos-release")
+
+
 def check_workflows_pinned() -> None:
     wf_dir = REPO_ROOT / ".github/workflows"
-    workflows = sorted(wf_dir.glob("*.yml"))
+    workflows = sorted({*wf_dir.glob("*.yml"), *wf_dir.glob("*.yaml")})
     if len(workflows) < 8:
         fail(f"expected at least 8 GitHub workflows (ci, macos-release, 6 pkg-*), found {len(workflows)}")
 
@@ -141,13 +180,7 @@ def check_workflows_pinned() -> None:
 
     # Verify macos-release.yml isolates secret-free build job from macos-release signing job
     release_wf = (wf_dir / "macos-release.yml").read_text(encoding="utf-8")
-    if "  sign-and-notarize:" not in release_wf:
-        fail(".github/workflows/macos-release.yml must separate build and sign-and-notarize jobs")
-    build_part, sign_part = release_wf.split("  sign-and-notarize:", 1)
-    if "secrets." in build_part:
-        fail(".github/workflows/macos-release.yml build job must not access signing/notarization secrets")
-    if "environment: macos-release" not in sign_part:
-        fail(".github/workflows/macos-release.yml sign-and-notarize job must use environment: macos-release")
+    check_release_workflow_isolation(release_wf)
 
 
 def check_entitlements_hardening() -> None:
@@ -179,16 +212,260 @@ def check_entitlements_hardening() -> None:
         fail("target-arm64/Info.plist must set LSFileQuarantineEnabled=true for Gatekeeper quarantine")
 
 
+_CHAR_LITERAL_RE = re.compile(
+    r"'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]{1,6}\}|.)|[^'\\])'"
+)
+
+
+def _strip_rust_comments(text: str) -> str:
+    """Strip Rust // and /* */ comments while preserving string and char literals."""
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    in_str = False
+    in_raw_hashes: int | None = None
+    in_line = False
+    block_depth = 0
+    while i < n:
+        ch = text[i]
+        nxt = text[i + 1] if i + 1 < n else ""
+        if in_line:
+            if ch == "\n":
+                in_line = False
+                out.append(ch)
+            i += 1
+            continue
+        if block_depth > 0:
+            if ch == "/" and nxt == "*":
+                block_depth += 1
+                i += 2
+            elif ch == "*" and nxt == "/":
+                block_depth -= 1
+                i += 2
+            elif ch == "\n":
+                out.append(ch)
+                i += 1
+            else:
+                i += 1
+            continue
+        if in_str:
+            out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                out.append(nxt)
+                i += 2
+                continue
+            if ch == '"':
+                in_str = False
+            i += 1
+            continue
+        if in_raw_hashes is not None:
+            out.append(ch)
+            if ch == '"' and text[i + 1 : i + 1 + in_raw_hashes] == "#" * in_raw_hashes:
+                out.append("#" * in_raw_hashes)
+                i += 1 + in_raw_hashes
+                in_raw_hashes = None
+                continue
+            i += 1
+            continue
+        if ch == "/" and nxt == "/":
+            in_line = True
+            i += 2
+            continue
+        if ch == "/" and nxt == "*":
+            block_depth = 1
+            i += 2
+            continue
+        if ch == "r" and i + 1 < n and nxt in ('"', "#"):
+            j = i + 1
+            while j < n and text[j] == "#":
+                j += 1
+            if j < n and text[j] == '"':
+                in_raw_hashes = j - (i + 1)
+                out.append(text[i : j + 1])
+                i = j + 1
+                continue
+        if ch == "'":
+            cm = _CHAR_LITERAL_RE.match(text, i)
+            if cm:
+                out.append(cm.group(0))
+                i = cm.end()
+                continue
+        if ch == '"':
+            in_str = True
+            out.append(ch)
+            i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _find_matching_brace(text: str, open_idx: int) -> int:
+    """Return index of matching '}' ignoring braces inside string/char literals."""
+    depth = 0
+    i = open_idx
+    n = len(text)
+    in_str = False
+    in_raw_hashes: int | None = None
+    while i < n:
+        ch = text[i]
+        nxt = text[i + 1] if i + 1 < n else ""
+        if in_str:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                in_str = False
+            i += 1
+            continue
+        if in_raw_hashes is not None:
+            if ch == '"' and text[i + 1 : i + 1 + in_raw_hashes] == "#" * in_raw_hashes:
+                i += 1 + in_raw_hashes
+                in_raw_hashes = None
+                continue
+            i += 1
+            continue
+        if ch == "r" and i + 1 < n and nxt in ('"', "#"):
+            j = i + 1
+            while j < n and text[j] == "#":
+                j += 1
+            if j < n and text[j] == '"':
+                in_raw_hashes = j - (i + 1)
+                i = j + 1
+                continue
+        if ch == "'":
+            cm = _CHAR_LITERAL_RE.match(text, i)
+            if cm:
+                i = cm.end()
+                continue
+        if ch == '"':
+            in_str = True
+            i += 1
+            continue
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    return n - 1
+
+
+def check_test_source_no_live_prod(label: str, text: str) -> None:
+    """Reject live totaldrop.app endpoints in any test/helper code that starts sessions."""
+    stripped = _strip_rust_comments(text)
+    if "totaldrop_mac_session_start_" not in stripped:
+        return
+    # Match brace-balanced #[test] / #[tokio::test(...)] fn bodies (including indented)
+    # so trailing helper functions can never inherit a validate_config_json exemption.
+    attr_re = re.compile(r"(?m)^[ \t]*#\[(?:tokio::)?test(?:\([^)]*\))?\]\s*$")
+    test_spans: list[tuple[int, int, str]] = []
+    search_pos = 0
+    while True:
+        am = attr_re.search(stripped, search_pos)
+        if not am:
+            break
+        fn_m = re.search(r"\bfn\s+([A-Za-z0-9_]+)\s*\(", stripped[am.end() :])
+        if not fn_m:
+            break
+        fn_abs = am.end() + fn_m.start()
+        brace_idx = stripped.find("{", fn_abs)
+        if brace_idx < 0:
+            break
+        end_idx = _find_matching_brace(stripped, brace_idx)
+        test_spans.append((am.start(), end_idx + 1, fn_m.group(1)))
+        search_pos = end_idx + 1
+
+    if not test_spans:
+        if "totaldrop.app" in stripped:
+            fail(f"{label}: must never probe live totaldrop.app in tests")
+        return
+
+    chunks: list[tuple[str, str]] = []
+    cursor = 0
+    for start, end, name in test_spans:
+        if start > cursor:
+            chunks.append(("non-test", stripped[cursor:start]))
+        chunks.append((name, stripped[start:end]))
+        cursor = end
+    if cursor < len(stripped):
+        chunks.append(("non-test", stripped[cursor:]))
+
+    for name, block in chunks:
+        if "totaldrop.app" not in block:
+            continue
+        if name == "non-test":
+            fail(f"{label}: non-test helper/constant must not contain live totaldrop.app endpoint")
+        if "totaldrop_mac_session_start_" in block:
+            fail(f"{label} [{name}]: must never probe live totaldrop.app in session-start test")
+        if "totaldrop_mac_validate_config_json" not in block:
+            fail(f"{label} [{name}]: live totaldrop.app fixture is only permitted in config validation tests")
+
+
 def check_no_live_prod_probing_in_tests() -> None:
     # Ensure Rust integration tests only connect to loopback 127.0.0.1 / [::1] and never dial live servers.
-    test_files = list((REPO_ROOT / "crates/totaldrop-macos-ffi/tests").glob("*.rs"))
+    test_files = sorted((REPO_ROOT / "crates/totaldrop-macos-ffi/tests").glob("*.rs"))
     for tf in test_files:
-        text = tf.read_text(encoding="utf-8")
-        # Reject any test passing live wss://rendezvous.totaldrop.app into session starters.
-        if "start_send_files" in text or "start_send_text" in text or "start_receive" in text:
-            for line in text.splitlines():
-                if "totaldrop_mac_session_start_" in line and "totaldrop.app" in line:
-                    fail(f"{tf.relative_to(REPO_ROOT)}: must never probe live totaldrop.app in tests")
+        check_test_source_no_live_prod(str(tf.relative_to(REPO_ROOT)), tf.read_text(encoding="utf-8"))
+
+
+def _expect_fail(fn, label: str) -> None:
+    try:
+        fn()
+    except SystemExit as exc:
+        if exc.code != 1:
+            raise AssertionError(f"{label}: expected exit code 1, got {exc.code}") from exc
+    else:
+        raise AssertionError(f"{label}: expected failure")
+
+
+def run_self_test() -> None:
+    # Reordered release workflow with secret leaked into build job.
+    _expect_fail(
+        lambda: check_release_workflow_isolation(
+            "jobs:\n  sign-and-notarize:\n    environment: macos-release\n  build:\n    env:\n      K: ${{ secrets.X }}\n"
+        ),
+        "reordered release secret leak",
+    )
+    # Commented-out environment line must not satisfy isolation check.
+    _expect_fail(
+        lambda: check_release_workflow_isolation(
+            "jobs:\n  build:\n    steps: []\n  sign-and-notarize:\n    # environment: macos-release\n    steps: []\n"
+        ),
+        "commented environment",
+    )
+    # Clean reordered release workflow with inline comments/quotes passes.
+    check_release_workflow_isolation(
+        'jobs: # top\n  "sign-and-notarize": # release\n    environment: "macos-release" # protected\n  build:\n    steps: []\n'
+    )
+    # Char literal '"' must not turn wss:// into a stripped comment.
+    _expect_fail(
+        lambda: check_test_source_no_live_prod(
+            "char.rs",
+            '#[test]\nfn evil() {\n    let q = \'"\';\n    let u = "wss://rendezvous.totaldrop.app";\n    totaldrop_mac_session_start_send_files(u);\n}\n',
+        ),
+        "char literal quote bypass",
+    )
+    # Helper placed immediately after validate_config_json test must NOT inherit exemption.
+    _expect_fail(
+        lambda: check_test_source_no_live_prod(
+            "helper.rs",
+            '#[test]\nfn v() { totaldrop_mac_validate_config_json("wss://rendezvous.totaldrop.app"); }\n'
+            'fn evil_helper() -> &str { "wss://rendezvous.totaldrop.app" }\n'
+            '#[tokio::test(flavor = "multi_thread")]\nasync fn s() { totaldrop_mac_session_start_send_files(evil_helper()); }\n',
+        ),
+        "trailing helper exemption leak",
+    )
+    # Indented validation-only test inside mod tests + comment mentioning totaldrop.app passes.
+    check_test_source_no_live_prod(
+        "ok.rs",
+        '// Never dial wss://rendezvous.totaldrop.app\nmod tests {\n'
+        '  #[test]\n  fn ok_start() { totaldrop_mac_session_start_receive("ws://127.0.0.1:9"); }\n'
+        '  #[test]\n  fn ok_val() { totaldrop_mac_validate_config_json("wss://rendezvous.totaldrop.app"); }\n'
+        '}\n',
+    )
+    print("verify_static_contracts self-test OK")
 
 
 def check_required_docs_and_no_secret_files() -> None:
@@ -207,6 +484,9 @@ def check_required_docs_and_no_secret_files() -> None:
 
 
 def main() -> int:
+    if "--self-test" in sys.argv[1:]:
+        run_self_test()
+        return 0
     check_forbid_unsafe()
     check_swift_no_crypto_and_beam_drop()
     check_workflows_pinned()

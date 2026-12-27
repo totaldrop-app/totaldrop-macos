@@ -84,6 +84,20 @@ def verify_macho_magic(bin_path: Path, label: str) -> None:
         raise ValueError(f"{label} ({bin_path}) is not a Mach-O binary (magic={head!r})")
 
 
+ALLOWED_DYLIB_PREFIXES: tuple[str, ...] = (
+    "/System/Library/",
+    "/usr/lib/",
+    "@rpath/",
+    "@executable_path/",
+)
+
+
+def is_allowed_dylib_path(dep: str) -> bool:
+    if ".." in dep.split("/"):
+        return False
+    return any(dep.startswith(prefix) for prefix in ALLOWED_DYLIB_PREFIXES)
+
+
 def verify_native_binary(
     bin_path: Path,
     label: str,
@@ -105,13 +119,7 @@ def verify_native_binary(
 
     otool_out = subprocess.check_output(["otool", "-L", str(bin_path)], text=True)
     for dep in parse_otool_dependencies(otool_out):
-        allowed = (
-            dep.startswith("/System/Library/")
-            or dep.startswith("/usr/lib/")
-            or dep.startswith("@rpath/")
-            or dep.startswith("@executable_path/")
-        )
-        if not allowed:
+        if not is_allowed_dylib_path(dep):
             raise ValueError(f"non-system dylib dependency leaked into {label}: {dep}")
 
     if require_extension_main:
@@ -656,6 +664,23 @@ def run_self_test() -> None:
             "/usr/lib/libSystem.B.dylib",
             "/System/Library/Frameworks/Security.framework/Versions/A/Security",
         ], f"unexpected parsed otool deps: {parsed!r}"
+
+        # Regression test: dylib paths with '..' segments must be rejected even under allowed prefixes.
+        for good_dep in (
+            "/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit",
+            "/usr/lib/libSystem.B.dylib",
+            "@rpath/TotalDrop.dylib",
+            "@executable_path/TotalDropHelper",
+        ):
+            assert is_allowed_dylib_path(good_dep), f"expected allowed dylib {good_dep}"
+        for bad_dep in (
+            "@executable_path/../Frameworks/Helper.dylib",
+            "@rpath/../../../opt/homebrew/lib/libssl.3.dylib",
+            "/usr/lib/../../tmp/libevil.dylib",
+            "/System/Library/../../evil.dylib",
+            "/opt/homebrew/lib/libssl.3.dylib",
+        ):
+            assert not is_allowed_dylib_path(bad_dep), f"expected rejection for {bad_dep}"
 
 
 def main() -> int:

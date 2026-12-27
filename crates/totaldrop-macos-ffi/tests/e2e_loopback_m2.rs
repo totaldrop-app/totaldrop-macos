@@ -4,8 +4,11 @@
 //! Tier-5 opaque-box C ABI loopback E2E suite for Milestone M2:
 //! - Multi-file directory tree transfer with Unicode filenames, byte-exact integrity,
 //!   and non-overwrite placement when a file already exists in the destination;
-//! - Receiver decline flow (both files and inline text) verifying localized headlines;
-//! - Active session cancellation (`totaldrop_mac_session_stop`) without hang;
+//! - Receiver decline flow for both files and inline text verifying localized headlines;
+//! - Active session cancellation (`totaldrop_mac_session_stop`) both before peer join and
+//!   after peer handshake (`offer_ready`), verifying `headline_key == "errorStopped"`;
+//! - Successful Privacy Mode (`privacy_mode: true`) file transfer traversed strictly over
+//!   a loopback WebSocket forwarding relay;
 //! - 35-language bundle parity across all canonical locales + RTL + security strings;
 //! - Config, destination, and `MAX_TEXT` security rejection matrix.
 
@@ -22,6 +25,7 @@ use std::ffi::{CStr, CString, c_char};
 use std::net::SocketAddr;
 use std::ptr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
@@ -29,6 +33,8 @@ use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio::sync::{Mutex, mpsc};
 use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
+use tokio_tungstenite::tungstenite::http::StatusCode;
 use totaldrop_macos_ffi::{
     FFI_OK, totaldrop_mac_inspect_send_text_json, totaldrop_mac_session_accept_offer,
     totaldrop_mac_session_decline_offer, totaldrop_mac_session_destroy,
@@ -38,6 +44,7 @@ use totaldrop_macos_ffi::{
     totaldrop_mac_ui_bundle_json, totaldrop_mac_validate_config_json,
     totaldrop_mac_validate_destination_json,
 };
+use totaldrop_proto::relay as relay_wire;
 use totaldrop_proto::wire::{ClientMessage, ServerMessage};
 
 fn take_string(ptr: *mut c_char) -> String {
@@ -68,6 +75,140 @@ struct MockMailbox {
     id: [u8; 16],
     messages: Vec<(usize, String, Vec<u8>)>,
     peers: Vec<(usize, mpsc::UnboundedSender<Message>)>,
+}
+
+type RelayRooms = HashMap<String, HashMap<[u8; 32], (u64, mpsc::UnboundedSender<Message>)>>;
+
+/// Loopback WebSocket forwarding relay speaking `totaldrop_proto::relay` framing
+/// (challenge -> hello -> ok -> batched datagram forwarding) for Privacy Mode E2E tests.
+///
+/// NOTE: Test-only fixture — validates pair-path membership and message framing without
+/// re-implementing Ed25519 signature verification (which lives in the real relay servers
+/// and avoids adding a crypto dev-dependency to `totaldrop-macos-ffi`).
+#[allow(clippy::result_large_err)]
+async fn spawn_loopback_relay() -> (SocketAddr, Arc<AtomicU64>, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let rooms: Arc<Mutex<RelayRooms>> = Arc::new(Mutex::new(HashMap::new()));
+    let next_conn_id = Arc::new(AtomicU64::new(1));
+    let forwarded_frames = Arc::new(AtomicU64::new(0));
+    let forwarded_task = Arc::clone(&forwarded_frames);
+
+    let handle = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let rooms = Arc::clone(&rooms);
+            let conn_id = next_conn_id.fetch_add(1, Ordering::Relaxed);
+            let forwarded = Arc::clone(&forwarded_task);
+            tokio::spawn(async move {
+                let mut parsed_pair: Option<(String, [u8; 32], [u8; 32])> = None;
+                let ws = tokio_tungstenite::accept_hdr_async(
+                    stream,
+                    |req: &Request, resp: Response| -> Result<Response, ErrorResponse> {
+                        let seg = req.uri().path().trim_matches('/');
+                        let Some((a, b)) = relay_wire::parse_pair_name(seg) else {
+                            let mut err_resp =
+                                ErrorResponse::new(Some("bad relay pair".to_owned()));
+                            *err_resp.status_mut() = StatusCode::BAD_REQUEST;
+                            return Err(err_resp);
+                        };
+                        parsed_pair = Some((seg.to_owned(), a, b));
+                        Ok(resp)
+                    },
+                )
+                .await;
+                let Ok(ws) = ws else {
+                    return;
+                };
+                let Some((room_name, key_a, key_b)) = parsed_pair else {
+                    return;
+                };
+                let (mut sink, mut stream) = ws.split();
+                let nonce = [0x42u8; 32];
+                if sink
+                    .send(Message::Binary(relay_wire::challenge(&nonce).into()))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                let Some(Ok(Message::Binary(hello_bytes))) = stream.next().await else {
+                    return;
+                };
+                let Some((my_key, _sig)) = relay_wire::parse_hello(&hello_bytes) else {
+                    return;
+                };
+                if my_key != key_a && my_key != key_b {
+                    return;
+                }
+                if sink
+                    .send(Message::Binary(relay_wire::ok().into()))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+
+                let (tx, mut rx) = mpsc::unbounded_channel::<Message>();
+                {
+                    let mut guard = rooms.lock().await;
+                    guard
+                        .entry(room_name.clone())
+                        .or_default()
+                        .insert(my_key, (conn_id, tx));
+                }
+
+                let writer = tokio::spawn(async move {
+                    while let Some(msg) = rx.recv().await {
+                        let is_close = matches!(msg, Message::Close(_));
+                        if sink.send(msg).await.is_err() || is_close {
+                            break;
+                        }
+                    }
+                });
+
+                while let Some(Ok(Message::Binary(raw))) = stream.next().await {
+                    let Some((dst_key, datagrams)) = relay_wire::parse_frame(&raw) else {
+                        continue;
+                    };
+                    if dst_key == my_key || (dst_key != key_a && dst_key != key_b) {
+                        continue;
+                    }
+                    let mut batch = relay_wire::Batch::new(&my_key);
+                    for dg in datagrams {
+                        batch.push(dg);
+                    }
+                    if batch.is_empty() {
+                        continue;
+                    }
+                    let peer_tx = {
+                        let guard = rooms.lock().await;
+                        guard
+                            .get(&room_name)
+                            .and_then(|room| room.get(&dst_key))
+                            .map(|(_, tx)| tx.clone())
+                    };
+                    if let Some(peer_tx) = peer_tx
+                        && peer_tx.send(Message::Binary(batch.finish().into())).is_ok()
+                    {
+                        forwarded.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+
+                let mut guard = rooms.lock().await;
+                if let Some(room) = guard.get_mut(&room_name) {
+                    if room.get(&my_key).is_some_and(|(id, _)| *id == conn_id) {
+                        room.remove(&my_key);
+                    }
+                    if room.is_empty() {
+                        guard.remove(&room_name);
+                    }
+                }
+                drop(guard);
+                let _ = writer.await;
+            });
+        }
+    });
+    (addr, forwarded_frames, handle)
 }
 
 async fn spawn_loopback_rendezvous() -> (SocketAddr, tokio::task::JoinHandle<()>) {
@@ -211,11 +352,20 @@ fn e2e_multi_file_non_overwrite_decline_and_stop_over_loopback() {
         .build()
         .unwrap();
     let (rv_addr, rv_task) = rt.block_on(spawn_loopback_rendezvous());
+    let (relay_addr, relay_frames, relay_task) = rt.block_on(spawn_loopback_relay());
     let cfg = json!({
         "server": format!("ws://{rv_addr}"),
         "relay": "",
         "stun": "",
         "privacy_mode": false,
+        "stronger_code": false
+    })
+    .to_string();
+    let privacy_cfg = json!({
+        "server": format!("ws://{rv_addr}"),
+        "relay": format!("ws://{relay_addr}"),
+        "stun": "",
+        "privacy_mode": true,
         "stronger_code": false
     })
     .to_string();
@@ -230,8 +380,12 @@ fn e2e_multi_file_non_overwrite_decline_and_stop_over_loopback() {
     ));
     let src_dir = temp_root.join("src");
     let dst_dir = temp_root.join("dst");
+    let decline_dst = temp_root.join("decline-dst");
+    let privacy_dst = temp_root.join("privacy-dst");
     std::fs::create_dir_all(&src_dir).unwrap();
     std::fs::create_dir_all(&dst_dir).unwrap();
+    std::fs::create_dir_all(&decline_dst).unwrap();
+    std::fs::create_dir_all(&privacy_dst).unwrap();
 
     // 1. Multi-file transfer with pre-existing collision file (must NOT overwrite).
     let file_a = src_dir.join("report.bin");
@@ -361,7 +515,7 @@ fn e2e_multi_file_non_overwrite_decline_and_stop_over_loopback() {
     assert_eq!(totaldrop_mac_session_destroy(send_h), FFI_OK);
     assert_eq!(totaldrop_mac_session_destroy(recv_h), FFI_OK);
 
-    // 2. Receiver decline flow for inline text verifies localized declined events on both peers.
+    // 2a. Receiver decline flow for inline text verifies localized declined events on both peers.
     let decline_text = "decline-me-text";
     // SAFETY: `decline_text` is valid for `decline_text.len()` bytes and all CStrings are NUL-terminated.
     let decline_send = unsafe {
@@ -420,7 +574,70 @@ fn e2e_multi_file_non_overwrite_decline_and_stop_over_loopback() {
     assert_eq!(totaldrop_mac_session_destroy(decline_send), FFI_OK);
     assert_eq!(totaldrop_mac_session_destroy(decline_recv), FFI_OK);
 
-    // 3. Active waiting session cancellation via `totaldrop_mac_session_stop`.
+    // 2b. Receiver decline flow for files verifies no files are placed.
+    let single_file_json =
+        serde_json::to_string(&vec![file_a.to_string_lossy().into_owned()]).unwrap();
+    // SAFETY: All pointers are valid NUL-terminated CStrings.
+    let file_decline_send = unsafe {
+        totaldrop_mac_session_start_send_files(
+            cstr(&single_file_json).as_ptr(),
+            cstr(&cfg).as_ptr(),
+            cstr(r#"["en-US"]"#).as_ptr(),
+            cstr("en_US").as_ptr(),
+        )
+    };
+    let file_decline_ready = poll_until(file_decline_send, Duration::from_secs(15), |ev| {
+        ev["event"] == "code_ready" || ev["event"] == "failed"
+    });
+    let file_decline_code = file_decline_ready
+        .iter()
+        .find(|e| e["event"] == "code_ready")
+        .unwrap()["display_code"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // SAFETY: All pointers are valid NUL-terminated CStrings.
+    let file_decline_recv = unsafe {
+        totaldrop_mac_session_start_receive(
+            cstr(&file_decline_code).as_ptr(),
+            cstr(&cfg).as_ptr(),
+            cstr(r#"["en-US"]"#).as_ptr(),
+            cstr("en_US").as_ptr(),
+        )
+    };
+    let file_decline_offer = poll_until(file_decline_recv, Duration::from_secs(15), |ev| {
+        ev["event"] == "offer_ready" || ev["event"] == "failed"
+    });
+    assert_eq!(file_decline_offer.last().unwrap()["is_text"], false);
+    assert_eq!(
+        totaldrop_mac_session_decline_offer(file_decline_recv),
+        FFI_OK
+    );
+
+    let file_recv_declined = poll_until(file_decline_recv, Duration::from_secs(15), |ev| {
+        ev["event"] == "declined" || ev["event"] == "failed"
+    });
+    let file_recv_declined_ev = file_recv_declined.last().unwrap();
+    assert_eq!(file_recv_declined_ev["event"], "declined");
+    assert_eq!(file_recv_declined_ev["is_text"], false);
+    assert!(
+        file_recv_declined_ev["headline"]
+            .as_str()
+            .is_some_and(|h| !h.is_empty())
+    );
+    assert!(std::fs::read_dir(&decline_dst).unwrap().next().is_none());
+
+    let file_send_declined = poll_until(file_decline_send, Duration::from_secs(15), |ev| {
+        ev["event"] == "declined" || ev["event"] == "failed"
+    });
+    let file_send_declined_ev = file_send_declined.last().unwrap();
+    assert_eq!(file_send_declined_ev["event"], "failed");
+    assert_eq!(file_send_declined_ev["headline_key"], "errorDeclined");
+    assert_eq!(totaldrop_mac_session_destroy(file_decline_send), FFI_OK);
+    assert_eq!(totaldrop_mac_session_destroy(file_decline_recv), FFI_OK);
+
+    // 3a. Active waiting (pre-peer) cancellation via `totaldrop_mac_session_stop`.
     let cancel_text = "cancel-before-peer";
     // SAFETY: `cancel_text` is valid for `cancel_text.len()` bytes and all CStrings are NUL-terminated.
     let stop_h = unsafe {
@@ -439,9 +656,137 @@ fn e2e_multi_file_non_overwrite_decline_and_stop_over_loopback() {
     let stopped_evs = poll_until(stop_h, Duration::from_secs(10), |ev| {
         ev["event"] == "failed" || ev["event"] == "done"
     });
-    assert_eq!(stopped_evs.last().unwrap()["event"], "failed");
+    let stopped_ev = stopped_evs.last().unwrap();
+    assert_eq!(stopped_ev["event"], "failed");
+    assert_eq!(stopped_ev["headline_key"], "errorStopped");
     assert_eq!(totaldrop_mac_session_destroy(stop_h), FFI_OK);
 
+    // 3b. Post-handshake cancellation after peer completes CPace and reaches `offer_ready`.
+    // SAFETY: All pointers are valid NUL-terminated CStrings.
+    let mid_send_h = unsafe {
+        totaldrop_mac_session_start_send_files(
+            cstr(&single_file_json).as_ptr(),
+            cstr(&cfg).as_ptr(),
+            cstr(r#"["en-US"]"#).as_ptr(),
+            cstr("en_US").as_ptr(),
+        )
+    };
+    let mid_ready = poll_until(mid_send_h, Duration::from_secs(15), |ev| {
+        ev["event"] == "code_ready" || ev["event"] == "failed"
+    });
+    let mid_code = mid_ready
+        .iter()
+        .find(|e| e["event"] == "code_ready")
+        .unwrap()["display_code"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    // SAFETY: All pointers are valid NUL-terminated CStrings.
+    let mid_recv_h = unsafe {
+        totaldrop_mac_session_start_receive(
+            cstr(&mid_code).as_ptr(),
+            cstr(&cfg).as_ptr(),
+            cstr(r#"["en-US"]"#).as_ptr(),
+            cstr("en_US").as_ptr(),
+        )
+    };
+    let mid_offer = poll_until(mid_recv_h, Duration::from_secs(15), |ev| {
+        ev["event"] == "offer_ready" || ev["event"] == "failed"
+    });
+    assert_eq!(mid_offer.last().unwrap()["event"], "offer_ready");
+    assert_eq!(totaldrop_mac_session_stop(mid_send_h), FFI_OK);
+
+    let mid_send_stopped = poll_until(mid_send_h, Duration::from_secs(10), |ev| {
+        ev["event"] == "failed" || ev["event"] == "done"
+    });
+    let mid_send_ev = mid_send_stopped.last().unwrap();
+    assert_eq!(mid_send_ev["event"], "failed");
+    assert_eq!(mid_send_ev["headline_key"], "errorStopped");
+    let mid_recv_stopped = poll_until(mid_recv_h, Duration::from_secs(10), |ev| {
+        ev["event"] == "failed" || ev["event"] == "done"
+    });
+    let mid_recv_ev = mid_recv_stopped.last().unwrap();
+    assert_eq!(mid_recv_ev["event"], "failed");
+    assert!(
+        matches!(
+            mid_recv_ev["headline_key"].as_str(),
+            Some("errorPeerLeft" | "errorCancelled")
+        ),
+        "unexpected receiver headline_key after sender stop: {mid_recv_ev:#?}"
+    );
+    assert_eq!(totaldrop_mac_session_destroy(mid_send_h), FFI_OK);
+    assert_eq!(totaldrop_mac_session_destroy(mid_recv_h), FFI_OK);
+
+    // 4. Successful Privacy Mode (`privacy_mode: true`) transfer via loopback relay only.
+    relay_frames.store(0, Ordering::SeqCst);
+    // SAFETY: All pointers are valid NUL-terminated CStrings.
+    let priv_send_h = unsafe {
+        totaldrop_mac_session_start_send_files(
+            cstr(&single_file_json).as_ptr(),
+            cstr(&privacy_cfg).as_ptr(),
+            cstr(r#"["en-US"]"#).as_ptr(),
+            cstr("en_US").as_ptr(),
+        )
+    };
+    let priv_ready = poll_until(priv_send_h, Duration::from_secs(15), |ev| {
+        ev["event"] == "code_ready" || ev["event"] == "failed"
+    });
+    let priv_code = priv_ready
+        .iter()
+        .find(|e| e["event"] == "code_ready")
+        .unwrap()["display_code"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    // SAFETY: All pointers are valid NUL-terminated CStrings.
+    let priv_recv_h = unsafe {
+        totaldrop_mac_session_start_receive(
+            cstr(&priv_code).as_ptr(),
+            cstr(&privacy_cfg).as_ptr(),
+            cstr(r#"["en-US"]"#).as_ptr(),
+            cstr("en_US").as_ptr(),
+        )
+    };
+    let priv_offer = poll_until(priv_recv_h, Duration::from_secs(15), |ev| {
+        ev["event"] == "offer_ready" || ev["event"] == "failed"
+    });
+    assert_eq!(priv_offer.last().unwrap()["event"], "offer_ready");
+    let priv_accept_rc = {
+        // SAFETY: `privacy_dst` CString lives for the duration of the FFI call.
+        unsafe {
+            totaldrop_mac_session_accept_offer(
+                priv_recv_h,
+                cstr(&privacy_dst.to_string_lossy()).as_ptr(),
+            )
+        }
+    };
+    assert_eq!(priv_accept_rc, FFI_OK);
+    let priv_recv_done = poll_until(priv_recv_h, Duration::from_secs(20), |ev| {
+        ev["event"] == "done" || ev["event"] == "failed"
+    });
+    let priv_done_ev = priv_recv_done.last().unwrap();
+    assert_eq!(
+        priv_done_ev["event"], "done",
+        "privacy recv failed: {priv_recv_done:#?}"
+    );
+    assert_eq!(priv_done_ev["files_ok"], 1);
+    assert_eq!(priv_done_ev["files_failed"], 0);
+    assert_eq!(
+        std::fs::read(privacy_dst.join("report.bin")).unwrap(),
+        bytes_a
+    );
+    assert!(
+        relay_frames.load(Ordering::SeqCst) > 0,
+        "privacy_mode transfer must forward datagrams through the loopback relay"
+    );
+    let priv_send_done = poll_until(priv_send_h, Duration::from_secs(15), |ev| {
+        ev["event"] == "done" || ev["event"] == "failed"
+    });
+    assert_eq!(priv_send_done.last().unwrap()["event"], "done");
+    assert_eq!(totaldrop_mac_session_destroy(priv_send_h), FFI_OK);
+    assert_eq!(totaldrop_mac_session_destroy(priv_recv_h), FFI_OK);
+
+    relay_task.abort();
     rv_task.abort();
     let _ = std::fs::remove_dir_all(&temp_root);
 }

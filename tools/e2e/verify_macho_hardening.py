@@ -41,6 +41,7 @@ MH_PIE = 0x00200000
 LC_LOAD_DYLIB = 0x0C
 LC_LOAD_WEAK_DYLIB = 0x80000018
 LC_REEXPORT_DYLIB = 0x8000001F
+LC_LOAD_UPWARD_DYLIB = 0x80000023
 LC_BUILD_VERSION = 0x32
 PLATFORM_MACOS = 1
 
@@ -50,6 +51,12 @@ ALLOWED_DYLIB_PREFIXES = (
     "@rpath/",
     "@executable_path/",
 )
+
+
+def is_allowed_dylib_path(dep: str) -> bool:
+    if ".." in dep.split("/"):
+        return False
+    return any(dep.startswith(prefix) for prefix in ALLOWED_DYLIB_PREFIXES)
 
 
 @dataclass(frozen=True)
@@ -97,13 +104,18 @@ def parse_macho_slice(buf: bytes, offset: int, size: int) -> SliceAudit:
             platform, minos, _sdk, _ntools = struct.unpack_from("<IIII", buf, cmd_pos + 8)
             if platform == PLATFORM_MACOS:
                 min_macos = decode_version(minos)
-        elif cmd in (LC_LOAD_DYLIB, LC_LOAD_WEAK_DYLIB, LC_REEXPORT_DYLIB) and cmdsize >= 24:
+        elif (
+            cmd in (LC_LOAD_DYLIB, LC_LOAD_WEAK_DYLIB, LC_REEXPORT_DYLIB, LC_LOAD_UPWARD_DYLIB)
+            and cmdsize >= 24
+        ):
             (name_off,) = struct.unpack_from("<I", buf, cmd_pos + 8)
-            if name_off < cmdsize:
+            if 24 <= name_off < cmdsize:
                 raw_slice = buf[cmd_pos + name_off : cmd_pos + cmdsize]
                 nul = raw_slice.find(b"\x00")
                 name_bytes = raw_slice if nul < 0 else raw_slice[:nul]
                 dylibs.append(name_bytes.decode("utf-8", errors="replace"))
+            else:
+                raise ValueError(f"invalid dylib name offset {name_off} (cmdsize={cmdsize})")
 
         cmd_pos += cmdsize
 
@@ -126,22 +138,48 @@ def inspect_macho_binary(path: Path) -> list[SliceAudit]:
 
     if be_magic == FAT_MAGIC:
         (nfat,) = struct.unpack_from(">I", data, 4)
+        table_end = 8 + nfat * 20
         slices: list[SliceAudit] = []
         pos = 8
         for _ in range(nfat):
-            _cpu, _sub, off, size, _align = struct.unpack_from(">IIIII", data, pos)
+            if pos + 20 > len(data):
+                raise ValueError(f"{path}: truncated FAT_MAGIC header table")
+            cpu, _sub, off, size, _align = struct.unpack_from(">IIIII", data, pos)
             pos += 20
-            slices.append(parse_macho_slice(data, off, size))
+            if off < table_end:
+                raise ValueError(f"{path}: fat slice offset {off} overlaps header table")
+            expected_arch = CPU_NAMES.get(cpu)
+            if expected_arch is None:
+                raise ValueError(f"{path}: unsupported fat table CPU type: 0x{cpu:x}")
+            audit = parse_macho_slice(data, off, size)
+            if audit.arch != expected_arch:
+                raise ValueError(
+                    f"{path}: fat table CPU {expected_arch} does not match slice arch {audit.arch}"
+                )
+            slices.append(audit)
         return slices
 
     if be_magic == FAT_MAGIC_64:
         (nfat,) = struct.unpack_from(">I", data, 4)
+        table_end = 8 + nfat * 32
         slices = []
         pos = 8
         for _ in range(nfat):
-            _cpu, _sub, off, size, _align, _res = struct.unpack_from(">IIQQII", data, pos)
+            if pos + 32 > len(data):
+                raise ValueError(f"{path}: truncated FAT_MAGIC_64 header table")
+            cpu, _sub, off, size, _align, _res = struct.unpack_from(">IIQQII", data, pos)
             pos += 32
-            slices.append(parse_macho_slice(data, off, size))
+            if off < table_end:
+                raise ValueError(f"{path}: fat64 slice offset {off} overlaps header table")
+            expected_arch = CPU_NAMES.get(cpu)
+            if expected_arch is None:
+                raise ValueError(f"{path}: unsupported fat64 table CPU type: 0x{cpu:x}")
+            audit = parse_macho_slice(data, off, size)
+            if audit.arch != expected_arch:
+                raise ValueError(
+                    f"{path}: fat64 table CPU {expected_arch} does not match slice arch {audit.arch}"
+                )
+            slices.append(audit)
         return slices
 
     if le_magic == MH_MAGIC_64:
@@ -179,7 +217,7 @@ def verify_binary(
                 f"{path} [{s.arch}]: LC_BUILD_VERSION min macOS={s.min_macos!r} < {min_major}.0.0"
             )
         for dep in s.dylibs:
-            if not any(dep.startswith(prefix) for prefix in ALLOWED_DYLIB_PREFIXES):
+            if not is_allowed_dylib_path(dep):
                 raise ValueError(f"{path} [{s.arch}]: non-system dylib dependency leaked: {dep}")
 
     return slices
@@ -191,15 +229,28 @@ def build_synthetic_macho(
     flags: int = MH_PIE,
     min_major: int = 15,
     dylib: str = "/usr/lib/libSystem.B.dylib",
+    dylib_cmd: int = LC_LOAD_DYLIB,
 ) -> bytes:
     lc_build = struct.pack("<IIIIII", LC_BUILD_VERSION, 24, PLATFORM_MACOS, min_major << 16, min_major << 16, 0)
     raw_name = dylib.encode("utf-8") + b"\x00"
     pad = (8 - (len(raw_name) % 8)) % 8
     dylib_cmdsize = 24 + len(raw_name) + pad
-    lc_dylib = struct.pack("<IIIIII", LC_LOAD_DYLIB, dylib_cmdsize, 24, 0, 0x10000, 0x10000) + raw_name + (b"\x00" * pad)
+    lc_dylib = struct.pack("<IIIIII", dylib_cmd, dylib_cmdsize, 24, 0, 0x10000, 0x10000) + raw_name + (b"\x00" * pad)
     cmds = lc_build + lc_dylib
     hdr = struct.pack("<IIIIIIII", MH_MAGIC_64, cputype, 0, filetype, 2, len(cmds), flags, 0)
     return hdr + cmds
+
+
+def _expect_value_error(fn, expected_substr: str, label: str) -> None:
+    try:
+        fn()
+    except ValueError as exc:
+        if expected_substr not in str(exc):
+            raise AssertionError(
+                f"{label}: expected ValueError containing {expected_substr!r}, got {str(exc)!r}"
+            ) from exc
+    else:
+        raise AssertionError(f"{label}: expected ValueError containing {expected_substr!r}")
 
 
 def run_self_test() -> None:
@@ -227,35 +278,119 @@ def run_self_test() -> None:
         fat_bin.write_bytes(fat)
         verify_binary(fat_bin, expected_arch="universal")
 
+        # 2b. Valid Universal FAT_MAGIC_64 binary
+        off64_arm = 72
+        off64_x86 = off64_arm + len(arm_bytes)
+        fat64 = (
+            struct.pack(">II", FAT_MAGIC_64, 2)
+            + struct.pack(">IIQQII", CPU_TYPE_ARM64, 0, off64_arm, len(arm_bytes), 3, 0)
+            + struct.pack(">IIQQII", CPU_TYPE_X86_64, 0, off64_x86, len(x86_bytes), 3, 0)
+            + arm_bytes
+            + x86_bytes
+        )
+        fat64_bin = tmp_path / "universal64_ok"
+        fat64_bin.write_bytes(fat64)
+        verify_binary(fat64_bin, expected_arch="universal")
+
         # 3. Negative: non-PIE must fail
         no_pie = tmp_path / "no_pie"
         no_pie.write_bytes(build_synthetic_macho(CPU_TYPE_ARM64, flags=0))
-        try:
-            verify_binary(no_pie, expected_arch="arm64")
-        except ValueError:
-            pass
-        else:
-            raise AssertionError("expected non-PIE binary to fail")
+        _expect_value_error(
+            lambda: verify_binary(no_pie, expected_arch="arm64"),
+            "MH_PIE (ASLR) flag is missing",
+            "non-PIE",
+        )
 
         # 4. Negative: executable stack must fail
         exec_stack = tmp_path / "exec_stack"
         exec_stack.write_bytes(build_synthetic_macho(CPU_TYPE_ARM64, flags=MH_PIE | MH_ALLOW_STACK_EXECUTION))
-        try:
-            verify_binary(exec_stack, expected_arch="arm64")
-        except ValueError:
-            pass
-        else:
-            raise AssertionError("expected MH_ALLOW_STACK_EXECUTION binary to fail")
+        _expect_value_error(
+            lambda: verify_binary(exec_stack, expected_arch="arm64"),
+            "MH_ALLOW_STACK_EXECUTION",
+            "exec stack",
+        )
 
         # 5. Negative: leaked Homebrew/non-system dylib must fail
         bad_dylib = tmp_path / "bad_dylib"
         bad_dylib.write_bytes(build_synthetic_macho(CPU_TYPE_ARM64, dylib="/opt/homebrew/lib/libssl.3.dylib"))
-        try:
-            verify_binary(bad_dylib, expected_arch="arm64")
-        except ValueError:
-            pass
-        else:
-            raise AssertionError("expected non-system dylib binary to fail")
+        _expect_value_error(
+            lambda: verify_binary(bad_dylib, expected_arch="arm64"),
+            "non-system dylib dependency leaked",
+            "non-system dylib",
+        )
+
+        # 6. Negative: LC_LOAD_UPWARD_DYLIB non-system dependency must fail
+        upward_dylib = tmp_path / "upward_dylib"
+        upward_dylib.write_bytes(
+            build_synthetic_macho(
+                CPU_TYPE_ARM64,
+                dylib="/opt/homebrew/lib/libupward.dylib",
+                dylib_cmd=LC_LOAD_UPWARD_DYLIB,
+            )
+        )
+        _expect_value_error(
+            lambda: verify_binary(upward_dylib, expected_arch="arm64"),
+            "non-system dylib dependency leaked",
+            "LC_LOAD_UPWARD_DYLIB",
+        )
+
+        # 7. Negative: '..' path traversal inside allowed prefix must fail
+        traversal_dylib = tmp_path / "traversal_dylib"
+        traversal_dylib.write_bytes(
+            build_synthetic_macho(CPU_TYPE_ARM64, dylib="@rpath/../../../opt/homebrew/lib/libevil.dylib")
+        )
+        _expect_value_error(
+            lambda: verify_binary(traversal_dylib, expected_arch="arm64"),
+            "non-system dylib dependency leaked",
+            "dylib traversal",
+        )
+
+        # 8. Negative: fat-table CPU mismatch (table says x86_64/arm64 swapped) must fail
+        swapped_fat = (
+            struct.pack(">II", FAT_MAGIC, 2)
+            + struct.pack(">IIIII", CPU_TYPE_X86_64, 0, off_arm, len(arm_bytes), 3)
+            + struct.pack(">IIIII", CPU_TYPE_ARM64, 0, off_x86, len(x86_bytes), 3)
+            + arm_bytes
+            + x86_bytes
+        )
+        swapped_bin = tmp_path / "swapped_fat"
+        swapped_bin.write_bytes(swapped_fat)
+        _expect_value_error(
+            lambda: verify_binary(swapped_bin, expected_arch="universal"),
+            "does not match slice arch",
+            "fat CPU mismatch",
+        )
+
+        swapped_fat64 = (
+            struct.pack(">II", FAT_MAGIC_64, 2)
+            + struct.pack(">IIQQII", CPU_TYPE_X86_64, 0, off64_arm, len(arm_bytes), 3, 0)
+            + struct.pack(">IIQQII", CPU_TYPE_ARM64, 0, off64_x86, len(x86_bytes), 3, 0)
+            + arm_bytes
+            + x86_bytes
+        )
+        swapped64_bin = tmp_path / "swapped_fat64"
+        swapped64_bin.write_bytes(swapped_fat64)
+        _expect_value_error(
+            lambda: verify_binary(swapped64_bin, expected_arch="universal"),
+            "does not match slice arch",
+            "fat64 CPU mismatch",
+        )
+
+        # 9. Negative: minimum macOS < 15 must fail
+        old_macos = tmp_path / "old_macos"
+        old_macos.write_bytes(build_synthetic_macho(CPU_TYPE_ARM64, min_major=14))
+        _expect_value_error(
+            lambda: verify_binary(old_macos, expected_arch="arm64"),
+            "min macOS=(14, 0, 0) < 15.0.0",
+            "min macOS < 15",
+        )
+
+        # 10. Negative: wrong single architecture must fail
+        _expect_value_error(
+            lambda: verify_binary(arm_bin, expected_arch="x86_64"),
+            "expected single arch 'x86_64'",
+            "wrong arch",
+        )
 
 
 def main() -> int:
