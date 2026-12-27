@@ -79,7 +79,7 @@ jobs:
             exit 1
           fi
 
-          git fetch origin main --depth=200
+          git fetch origin main
           if ! git merge-base --is-ancestor "${GITHUB_SHA}" origin/main; then
             echo "::error::Refusing to release commit ${GITHUB_SHA} because it is not an ancestor of origin/main."
             exit 1
@@ -163,7 +163,7 @@ jobs:
             exit 1
           fi
 
-          git fetch origin main --depth=200
+          git fetch origin main
           if ! git merge-base --is-ancestor "${GITHUB_SHA}" origin/main; then
             echo "::error::Refusing to sign commit ${GITHUB_SHA} because it is not an ancestor of origin/main."
             exit 1
