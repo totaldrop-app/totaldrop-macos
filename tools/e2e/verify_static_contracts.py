@@ -119,19 +119,27 @@ def check_swift_no_crypto_and_beam_drop() -> None:
         fail("ShareViewController.swift must decode camelCase isRtl matching Rust totaldrop_mac_ui_bundle_json")
 
 
-def _parse_workflow_jobs(text: str) -> dict[str, str]:
+_SECRET_REF_RE = re.compile(r"(?:^|[^A-Za-z0-9_])secrets(?:\s*\.|\s*\[)")
+
+
+def _parse_workflow_jobs_with_outside(text: str) -> tuple[dict[str, str], str]:
     jobs: dict[str, list[str]] = {}
+    outside_lines: list[str] = []
     in_jobs = False
     current_job: str | None = None
     for line in text.splitlines():
         code = line.split("#", 1)[0].rstrip()
         stripped = code.strip()
         if not in_jobs:
+            outside_lines.append(line)
             if re.match(r"^jobs:\s*$", code):
                 in_jobs = True
             continue
         if stripped and not line[0].isspace():
-            break
+            in_jobs = False
+            current_job = None
+            outside_lines.append(line)
+            continue
         m = re.match(r"^  (['\"]?)([A-Za-z0-9_-]+)\1:\s*$", code)
         if m:
             current_job = m.group(2)
@@ -139,18 +147,33 @@ def _parse_workflow_jobs(text: str) -> dict[str, str]:
             continue
         if current_job is not None:
             jobs[current_job].append(line)
-    return {name: "\n".join(lines) for name, lines in jobs.items()}
+        else:
+            outside_lines.append(line)
+    return ({name: "\n".join(lines) for name, lines in jobs.items()}, "\n".join(outside_lines))
+
+
+def _parse_workflow_jobs(text: str) -> dict[str, str]:
+    jobs, _ = _parse_workflow_jobs_with_outside(text)
+    return jobs
 
 
 def check_release_workflow_isolation(release_wf: str) -> None:
-    jobs = _parse_workflow_jobs(release_wf)
+    jobs, outside = _parse_workflow_jobs_with_outside(release_wf)
     if "build" not in jobs or "sign-and-notarize" not in jobs:
         fail(".github/workflows/macos-release.yml must separate build and sign-and-notarize jobs")
-    build_code = "\n".join(
-        ln for ln in jobs["build"].splitlines() if not ln.lstrip().startswith("#")
+    non_signing_parts = [outside] + [
+        body for name, body in jobs.items() if name != "sign-and-notarize"
+    ]
+    non_signing_code = "\n".join(
+        ln
+        for part in non_signing_parts
+        for ln in part.splitlines()
+        if not ln.lstrip().startswith("#")
     )
-    if "secrets." in build_code:
-        fail(".github/workflows/macos-release.yml build job must not access signing/notarization secrets")
+    if _SECRET_REF_RE.search(non_signing_code):
+        fail(
+            ".github/workflows/macos-release.yml must not reference secrets outside the sign-and-notarize job"
+        )
     if not re.search(
         r"(?m)^\s+environment:\s*['\"]?macos-release['\"]?\s*(?:#.*)?$",
         jobs["sign-and-notarize"],
@@ -353,7 +376,12 @@ def _find_matching_brace(text: str, open_idx: int) -> int:
 
 
 def check_test_source_no_live_prod(label: str, text: str) -> None:
-    """Reject live totaldrop.app endpoints in any test/helper code that starts sessions."""
+    """Reject live totaldrop.app endpoints in any test/helper code that starts sessions.
+
+    Limitation: static lexical scan without call-graph tracing; a test that calls both
+    `totaldrop_mac_validate_config_json` and a separate local helper invoking
+    `totaldrop_mac_session_start_*` is not traced across function boundaries.
+    """
     stripped = _strip_rust_comments(text)
     if "totaldrop_mac_session_start_" not in stripped:
         return
@@ -411,8 +439,12 @@ def check_no_live_prod_probing_in_tests() -> None:
 
 
 def _expect_fail(fn, label: str) -> None:
+    import contextlib
+    import io
+
     try:
-        fn()
+        with contextlib.redirect_stderr(io.StringIO()):
+            fn()
     except SystemExit as exc:
         if exc.code != 1:
             raise AssertionError(f"{label}: expected exit code 1, got {exc.code}") from exc
@@ -428,6 +460,20 @@ def run_self_test() -> None:
         ),
         "reordered release secret leak",
     )
+    # Workflow-level env secret (inherited by build) must fail.
+    _expect_fail(
+        lambda: check_release_workflow_isolation(
+            "env:\n  K: ${{ secrets.X }}\njobs:\n  build:\n    steps: []\n  sign-and-notarize:\n    environment: macos-release\n"
+        ),
+        "workflow-level secret leak",
+    )
+    # Third job referencing secrets (including bracket syntax) must fail.
+    _expect_fail(
+        lambda: check_release_workflow_isolation(
+            "jobs:\n  build:\n    steps: []\n  helper:\n    env:\n      K: ${{ secrets['X'] }}\n  sign-and-notarize:\n    environment: macos-release\n"
+        ),
+        "third-job bracket secret leak",
+    )
     # Commented-out environment line must not satisfy isolation check.
     _expect_fail(
         lambda: check_release_workflow_isolation(
@@ -437,7 +483,7 @@ def run_self_test() -> None:
     )
     # Clean reordered release workflow with inline comments/quotes passes.
     check_release_workflow_isolation(
-        'jobs: # top\n  "sign-and-notarize": # release\n    environment: "macos-release" # protected\n  build:\n    steps: []\n'
+        'jobs: # top\n  "sign-and-notarize": # release\n    environment: "macos-release" # protected\n    env:\n      S: ${{ secrets.OK }}\n  build:\n    # secrets.COMMENTED_OUT\n    steps: []\n'
     )
     # Char literal '"' must not turn wss:// into a stripped comment.
     _expect_fail(
