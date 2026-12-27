@@ -1958,6 +1958,15 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Verifies end-to-end through `prepare_macos_file_send` that:
+    /// - the caller's `MacStopHandle::wait_cleanup` blocks while the live scan runs
+    ///   (guards against reverting to `select!` around `PreparedSend::new`),
+    /// - `stop.cancel()` stops the running file scan with `CoreError::Stopped`, and
+    /// - `wait_cleanup` completes promptly once preparation returns.
+    ///
+    /// Exact deterministic `select!`-drop cleanup semantics are covered in
+    /// `totaldrop-core` via its `prepare_with_scan` closure seam, while mid-chunk
+    /// cancellation is also covered deterministically via `#[cfg(test)]` scan hooks.
     #[tokio::test]
     async fn prepare_macos_file_send_stops_mid_scan_on_large_sparse_file() {
         let dir = std::env::temp_dir().join(format!(
@@ -1970,8 +1979,11 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("sparse.bin");
         let created = std::fs::File::create(&file).unwrap();
-        // Sparse 40 GiB file occupies minimal disk blocks while taking seconds to hash.
-        created.set_len(40_000_000_000).unwrap();
+        // Sparse 2 GB file uses minimal disk blocks, stays above the 5 s stop
+        // timeout in unoptimized debug builds (~13 s full scan measured on Linux
+        // x86_64 debug), and keeps failure teardown bounded instead of hashing
+        // 40 GB for minutes.
+        created.set_len(2_000_000_000).unwrap();
         drop(created);
 
         let config = MacTransferConfig {
@@ -1985,11 +1997,32 @@ mod tests {
             async move { prepare_macos_file_send(&config, &files, &stop_task).await }
         });
 
-        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        let mut saw_cleanup_active = false;
+        let poll_start = tokio::time::Instant::now();
+        while poll_start.elapsed() < std::time::Duration::from_secs(2) {
+            if tokio::time::timeout(std::time::Duration::from_millis(20), stop.wait_cleanup())
+                .await
+                .is_err()
+            {
+                saw_cleanup_active = true;
+                break;
+            }
+            if prep_task.is_finished() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
         stop.cancel();
+        if !saw_cleanup_active {
+            prep_task.abort();
+            let _ = prep_task.await;
+            let _ = std::fs::remove_dir_all(&dir);
+            panic!("caller wait_cleanup must block while prepare_macos_file_send is scanning");
+        }
 
-        let err = tokio::time::timeout(std::time::Duration::from_secs(5), prep_task)
-            .await
+        let prep_res = tokio::time::timeout(std::time::Duration::from_secs(5), prep_task).await;
+        let _ = std::fs::remove_dir_all(&dir);
+        let err = prep_res
             .expect("prepare_macos_file_send must stop promptly during scan")
             .unwrap()
             .unwrap_err();
@@ -1997,7 +2030,8 @@ mod tests {
             matches!(err, CoreError::Stopped),
             "expected CoreError::Stopped mid-scan, got {err:?}"
         );
-        stop.wait_cleanup().await;
-        let _ = std::fs::remove_dir_all(&dir);
+        tokio::time::timeout(std::time::Duration::from_secs(2), stop.wait_cleanup())
+            .await
+            .expect("wait_cleanup must finish promptly after stopped scan");
     }
 }
