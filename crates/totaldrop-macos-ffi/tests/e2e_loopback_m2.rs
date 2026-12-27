@@ -166,7 +166,13 @@ async fn spawn_loopback_relay() -> (SocketAddr, Arc<AtomicU64>, tokio::task::Joi
                     }
                 });
 
-                while let Some(Ok(Message::Binary(raw))) = stream.next().await {
+                while let Some(next_msg) = stream.next().await {
+                    let raw = match next_msg {
+                        Ok(Message::Binary(raw)) => raw,
+                        Ok(Message::Ping(_) | Message::Pong(_)) => continue,
+                        Ok(Message::Close(_)) | Err(_) => break,
+                        Ok(_) => continue,
+                    };
                     let Some((dst_key, datagrams)) = relay_wire::parse_frame(&raw) else {
                         continue;
                     };

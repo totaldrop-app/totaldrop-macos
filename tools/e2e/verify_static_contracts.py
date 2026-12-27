@@ -120,36 +120,421 @@ def check_swift_no_crypto_and_beam_drop() -> None:
 
 
 _SECRET_REF_RE = re.compile(r"(?:^|[^A-Za-z0-9_])secrets(?:\s*\.|\s*\[)")
+_BLOCK_SCALAR_IND_RE = re.compile(r"^[|>](?:[+-]([1-9])?|([1-9])[+-]?)?$")
+_JOB_KEY_RE = re.compile(r"^( +)(?:(['\"])([A-Za-z0-9_-]+)\2|([A-Za-z0-9_-]+)):(?:([ \t]+)(.*)|(\{.*))?$")
+_JOBS_HEADER_RE = re.compile(r"^(['\"]?)jobs\1:\s*(.*)$")
+
+
+def _unquote_yaml_scalar(val: str) -> str:
+    s = val.strip()
+    if len(s) >= 2 and s[0] == s[-1] == "'":
+        return s[1:-1].replace("''", "'")
+    if len(s) >= 2 and s[0] == s[-1] == '"':
+        return re.sub(r'\\([\\"])', r"\1", s[1:-1])
+    return s
+
+
+def _block_scalar_min_indent(code: str) -> int | None:
+    """Return minimum content indentation if `code` opens a YAML block scalar.
+
+    Handles sequence prefixes (`- key: |`, `- - |`), unquoted keys containing
+    non-space `:` or `#`, quoted keys, YAML tags (`!!str`), anchors (`&a`), and
+    explicit indentation indicators (`|2`..`|9`).
+    """
+    n = len(code)
+    i = 0
+    while i < n and code[i] == " ":
+        i += 1
+    if i >= n:
+        return None
+
+    col = i
+    last_dash_col: int | None = None
+    while code.startswith("-", i) and (i + 1 == n or code[i + 1] in " \t"):
+        last_dash_col = i
+        i += 1
+        while i < n and code[i] in " \t":
+            i += 1
+        col = i
+
+    if i >= n:
+        return None
+
+    # Detect optional mapping key ending in `:` followed by whitespace (not inside quotes/flow).
+    has_key = False
+    key_col = col
+    val_start = i
+    if code[i] == "'":
+        j = i + 1
+        while j < n:
+            if code[j] == "'":
+                if j + 1 < n and code[j + 1] == "'":
+                    j += 2
+                    continue
+                j += 1
+                break
+            j += 1
+        k = j
+        while k < n and code[k] in " \t":
+            k += 1
+        if k < n and code[k] == ":" and k + 1 < n and code[k + 1] in " \t":
+            has_key = True
+            k += 1
+            while k < n and code[k] in " \t":
+                k += 1
+            val_start = k
+    elif code[i] == '"':
+        j = i + 1
+        while j < n:
+            if code[j] == "\\" and j + 1 < n:
+                j += 2
+                continue
+            if code[j] == '"':
+                j += 1
+                break
+            j += 1
+        k = j
+        while k < n and code[k] in " \t":
+            k += 1
+        if k < n and code[k] == ":" and k + 1 < n and code[k + 1] in " \t":
+            has_key = True
+            k += 1
+            while k < n and code[k] in " \t":
+                k += 1
+            val_start = k
+    else:
+        j = i
+        while j < n:
+            ch = code[j]
+            if ch == ":" and j + 1 < n and code[j + 1] in " \t":
+                has_key = True
+                k = j + 1
+                while k < n and code[k] in " \t":
+                    k += 1
+                val_start = k
+                break
+            j += 1
+
+    if not has_key and last_dash_col is None:
+        return None
+
+    # Skip optional YAML tags (`!tag`, `!!str`) and anchors (`&name`) before `|` / `>`.
+    pos = val_start
+    while pos < n and code[pos] in "!&":
+        while pos < n and code[pos] not in " \t,[]{}":
+            pos += 1
+        if pos >= n or code[pos] not in " \t":
+            return None
+        while pos < n and code[pos] in " \t":
+            pos += 1
+
+    tail = code[pos:].strip()
+    m = _BLOCK_SCALAR_IND_RE.match(tail)
+    if not m:
+        return None
+
+    parent_col = key_col if has_key else last_dash_col
+    assert parent_col is not None
+    explicit = m.group(1) or m.group(2)
+    return parent_col + (int(explicit) if explicit else 1)
+
+
+def _scan_yaml_lines(text: str) -> list[tuple[str, str, bool, bool]]:
+    """Return (raw_line, code_line, is_block_content, started_in_quote) per line.
+
+    Real YAML comments (outside quotes and block scalars, at start-of-line or
+    preceded by whitespace) are stripped from `code_line`. Block-scalar content
+    lines are returned verbatim so `# ${{ secrets.X }}` remains visible.
+    """
+    result: list[tuple[str, str, bool, bool]] = []
+    block_min_indent: int | None = None
+    in_quote: str | None = None
+    flow_depth = 0
+
+    for raw in text.splitlines():
+        if block_min_indent is not None:
+            if not raw.strip():
+                result.append((raw, raw, True, False))
+                continue
+            ind = len(raw) - len(raw.lstrip(" "))
+            if ind >= block_min_indent:
+                result.append((raw, raw, True, False))
+                continue
+            block_min_indent = None
+
+        started_in_quote = in_quote is not None
+        expect_scalar_start = not started_in_quote
+        just_closed_quote = False
+        code_end = len(raw)
+        i = 0
+        n = len(raw)
+        while i < n:
+            ch = raw[i]
+            if in_quote == "'":
+                if ch == "'":
+                    if i + 1 < n and raw[i + 1] == "'":
+                        i += 2
+                        continue
+                    in_quote = None
+                    expect_scalar_start = False
+                    just_closed_quote = True
+                i += 1
+                continue
+            if in_quote == '"':
+                if ch == "\\" and i + 1 < n:
+                    i += 2
+                    continue
+                if ch == '"':
+                    in_quote = None
+                    expect_scalar_start = False
+                    just_closed_quote = True
+                i += 1
+                continue
+            if ch in " \t":
+                just_closed_quote = False
+                i += 1
+                continue
+            if ch == "#" and (i == 0 or raw[i - 1] in " \t"):
+                code_end = i
+                break
+            if expect_scalar_start and ch in ("'", '"'):
+                in_quote = ch
+                expect_scalar_start = False
+                just_closed_quote = False
+                i += 1
+                continue
+            if expect_scalar_start and ch in "!&":
+                just_closed_quote = False
+                while i < n and raw[i] not in " \t,[]{}":
+                    i += 1
+                continue
+            if ch in "[{" and (expect_scalar_start or flow_depth > 0):
+                flow_depth += 1
+                expect_scalar_start = True
+                just_closed_quote = False
+                i += 1
+                continue
+            if ch in "]}" and flow_depth > 0:
+                flow_depth -= 1
+                expect_scalar_start = False
+                just_closed_quote = False
+                i += 1
+                continue
+            if ch == "," and flow_depth > 0:
+                expect_scalar_start = True
+                just_closed_quote = False
+                i += 1
+                continue
+            if ch == ":" and (
+                i + 1 == n
+                or raw[i + 1] in " \t"
+                or (flow_depth > 0 and raw[i + 1] in ",]}")
+                or just_closed_quote
+            ):
+                expect_scalar_start = True
+                just_closed_quote = False
+                i += 1
+                continue
+            if ch == "-" and (i + 1 == n or raw[i + 1] in " \t") and expect_scalar_start:
+                expect_scalar_start = True
+                just_closed_quote = False
+                i += 1
+                continue
+            expect_scalar_start = False
+            just_closed_quote = False
+            i += 1
+
+        code = raw[:code_end].rstrip()
+        result.append((raw, code, False, started_in_quote))
+        if in_quote is None and not started_in_quote:
+            min_ind = _block_scalar_min_indent(code)
+            if min_ind is not None:
+                block_min_indent = min_ind
+
+    return result
+
+
+def _iter_flow_map_entries(flow_text: str) -> list[tuple[str, str]] | None:
+    """Parse depth-1 entries of a YAML flow mapping `{k: v, ...}` in one pass."""
+    s = flow_text.strip()
+    if not s.startswith("{"):
+        return None
+    entries: list[tuple[str, str]] = []
+    brace_depth = 0
+    bracket_depth = 0
+    in_quote: str | None = None
+    expect_scalar_start = True
+    just_closed_quote = False
+    entry_start = 1
+    entry_colon: int | None = None
+    i = 0
+    n = len(s)
+
+    def _finish_entry(end: int) -> bool:
+        chunk = s[entry_start:end].strip()
+        if not chunk:
+            return True
+        if entry_colon is None:
+            return False
+        key = _unquote_yaml_scalar(s[entry_start:entry_colon])
+        val = s[entry_colon + 1 : end].strip()
+        entries.append((key, val))
+        return True
+
+    while i < n:
+        ch = s[i]
+        if in_quote == "'":
+            if ch == "'":
+                if i + 1 < n and s[i + 1] == "'":
+                    i += 2
+                    continue
+                in_quote = None
+                expect_scalar_start = False
+                just_closed_quote = True
+            i += 1
+            continue
+        if in_quote == '"':
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                in_quote = None
+                expect_scalar_start = False
+                just_closed_quote = True
+            i += 1
+            continue
+        if ch in " \t\r\n":
+            just_closed_quote = False
+            i += 1
+            continue
+        if expect_scalar_start and ch in ("'", '"'):
+            in_quote = ch
+            expect_scalar_start = False
+            just_closed_quote = False
+            i += 1
+            continue
+        if expect_scalar_start and ch in "!&":
+            just_closed_quote = False
+            while i < n and s[i] not in " \t\r\n,[]{}":
+                i += 1
+            continue
+        if ch == "{":
+            brace_depth += 1
+            expect_scalar_start = True
+            just_closed_quote = False
+            i += 1
+            continue
+        if ch == "}":
+            if brace_depth == 1 and bracket_depth == 0:
+                if not _finish_entry(i):
+                    return None
+                if s[i + 1 :].strip():
+                    return None
+                return entries
+            brace_depth -= 1
+            if brace_depth < 0:
+                return None
+            expect_scalar_start = False
+            just_closed_quote = False
+            i += 1
+            continue
+        if ch == "[":
+            bracket_depth += 1
+            expect_scalar_start = True
+            just_closed_quote = False
+            i += 1
+            continue
+        if ch == "]":
+            bracket_depth -= 1
+            if bracket_depth < 0:
+                return None
+            expect_scalar_start = False
+            just_closed_quote = False
+            i += 1
+            continue
+        if ch == ",":
+            if brace_depth == 1 and bracket_depth == 0:
+                if not _finish_entry(i):
+                    return None
+                entry_start = i + 1
+                entry_colon = None
+            expect_scalar_start = True
+            just_closed_quote = False
+            i += 1
+            continue
+        if ch == ":" and (
+            i + 1 == n or s[i + 1] in " \t\r\n,}]" or just_closed_quote
+        ):
+            if brace_depth == 1 and bracket_depth == 0 and entry_colon is None:
+                entry_colon = i
+            expect_scalar_start = True
+            just_closed_quote = False
+            i += 1
+            continue
+        expect_scalar_start = False
+        just_closed_quote = False
+        i += 1
+
+    return None
+
+
+def _parse_workflow_jobs_with_outside_scanned(
+    text: str,
+) -> tuple[dict[str, list[tuple[str, str, bool, bool]]], list[tuple[str, str, bool, bool]]]:
+    jobs: dict[str, list[tuple[str, str, bool, bool]]] = {}
+    outside: list[tuple[str, str, bool, bool]] = []
+    in_jobs = False
+    seen_jobs = False
+    job_indent: int | None = None
+    current_job: str | None = None
+    for raw, code, is_block, started_in_quote in _scan_yaml_lines(text):
+        stripped = code.strip()
+        if not in_jobs:
+            if not is_block and not started_in_quote:
+                jm = _JOBS_HEADER_RE.match(code)
+                if jm and not jm.group(2).strip():
+                    if seen_jobs:
+                        fail(".github/workflows/macos-release.yml contains duplicate top-level jobs key")
+                    seen_jobs = True
+                    in_jobs = True
+                    job_indent = None
+                    outside.append((raw, code, is_block, started_in_quote))
+                    continue
+            outside.append((raw, code, is_block, started_in_quote))
+            continue
+        if not is_block and not started_in_quote and stripped and not raw[0].isspace():
+            in_jobs = False
+            job_indent = None
+            current_job = None
+            if _JOBS_HEADER_RE.match(code):
+                fail(".github/workflows/macos-release.yml contains duplicate top-level jobs key")
+            outside.append((raw, code, is_block, started_in_quote))
+            continue
+        if not is_block and not started_in_quote and stripped:
+            m = _JOB_KEY_RE.match(code)
+            if m:
+                ind = len(m.group(1))
+                if job_indent is None:
+                    job_indent = ind
+                if ind == job_indent:
+                    current_job = m.group(3) or m.group(4)
+                    if current_job in jobs:
+                        fail(f".github/workflows/macos-release.yml contains duplicate job key {current_job!r}")
+                    jobs[current_job] = [(raw, code, is_block, started_in_quote)]
+                    continue
+        if current_job is not None:
+            jobs[current_job].append((raw, code, is_block, started_in_quote))
+        else:
+            outside.append((raw, code, is_block, started_in_quote))
+    return jobs, outside
 
 
 def _parse_workflow_jobs_with_outside(text: str) -> tuple[dict[str, str], str]:
-    jobs: dict[str, list[str]] = {}
-    outside_lines: list[str] = []
-    in_jobs = False
-    current_job: str | None = None
-    for line in text.splitlines():
-        code = line.split("#", 1)[0].rstrip()
-        stripped = code.strip()
-        if not in_jobs:
-            outside_lines.append(line)
-            if re.match(r"^jobs:\s*$", code):
-                in_jobs = True
-            continue
-        if stripped and not line[0].isspace():
-            in_jobs = False
-            current_job = None
-            outside_lines.append(line)
-            continue
-        m = re.match(r"^  (['\"]?)([A-Za-z0-9_-]+)\1:\s*$", code)
-        if m:
-            current_job = m.group(2)
-            jobs[current_job] = [line]
-            continue
-        if current_job is not None:
-            jobs[current_job].append(line)
-        else:
-            outside_lines.append(line)
-    return ({name: "\n".join(lines) for name, lines in jobs.items()}, "\n".join(outside_lines))
+    jobs, outside = _parse_workflow_jobs_with_outside_scanned(text)
+    return (
+        {name: "\n".join(raw for raw, _, _, _ in lines) for name, lines in jobs.items()},
+        "\n".join(raw for raw, _, _, _ in outside),
+    )
 
 
 def _parse_workflow_jobs(text: str) -> dict[str, str]:
@@ -157,27 +542,59 @@ def _parse_workflow_jobs(text: str) -> dict[str, str]:
     return jobs
 
 
+def _job_has_macos_release_env(job_lines: list[tuple[str, str, bool, bool]]) -> bool:
+    """Verify `environment: macos-release` as a unique direct property of the signing job."""
+    header_raw, header_code, _, _ = job_lines[0]
+    hm = _JOB_KEY_RE.match(header_code)
+    if not hm:
+        return False
+    header_val = (hm.group(6) or hm.group(7) or "").strip()
+    if header_val.startswith("{"):
+        flow_parts = [header_val]
+        for _, code, is_block, _ in job_lines[1:]:
+            if not is_block:
+                flow_parts.append(code)
+        entries = _iter_flow_map_entries("\n".join(flow_parts))
+        if entries is None:
+            return False
+        env_vals = [_unquote_yaml_scalar(v) for k, v in entries if k == "environment"]
+        return env_vals == ["macos-release"]
+
+    job_indent = len(header_raw) - len(header_raw.lstrip(" "))
+    prop_indent: int | None = None
+    env_vals: list[str] = []
+    for _, code, is_block, started_in_quote in job_lines[1:]:
+        if is_block or started_in_quote:
+            continue
+        stripped = code.strip()
+        if not stripped:
+            continue
+        ind = len(code) - len(code.lstrip(" "))
+        if ind <= job_indent:
+            continue
+        if prop_indent is None:
+            prop_indent = ind
+        if ind != prop_indent:
+            continue
+        em = re.match(r"^ *(['\"]?)environment\1:[ \t]+(.*)$", code)
+        if em:
+            env_vals.append(_unquote_yaml_scalar(em.group(2)))
+    return env_vals == ["macos-release"]
+
+
 def check_release_workflow_isolation(release_wf: str) -> None:
-    jobs, outside = _parse_workflow_jobs_with_outside(release_wf)
+    jobs, outside = _parse_workflow_jobs_with_outside_scanned(release_wf)
     if "build" not in jobs or "sign-and-notarize" not in jobs:
         fail(".github/workflows/macos-release.yml must separate build and sign-and-notarize jobs")
     non_signing_parts = [outside] + [
-        body for name, body in jobs.items() if name != "sign-and-notarize"
+        lines for name, lines in jobs.items() if name != "sign-and-notarize"
     ]
-    non_signing_code = "\n".join(
-        ln
-        for part in non_signing_parts
-        for ln in part.splitlines()
-        if not ln.lstrip().startswith("#")
-    )
+    non_signing_code = "\n".join(code for part in non_signing_parts for _, code, _, _ in part)
     if _SECRET_REF_RE.search(non_signing_code):
         fail(
             ".github/workflows/macos-release.yml must not reference secrets outside the sign-and-notarize job"
         )
-    if not re.search(
-        r"(?m)^\s+environment:\s*['\"]?macos-release['\"]?\s*(?:#.*)?$",
-        jobs["sign-and-notarize"],
-    ):
+    if not _job_has_macos_release_env(jobs["sign-and-notarize"]):
         fail(".github/workflows/macos-release.yml sign-and-notarize job must use environment: macos-release")
 
 
@@ -484,6 +901,222 @@ def run_self_test() -> None:
     # Clean reordered release workflow with inline comments/quotes passes.
     check_release_workflow_isolation(
         'jobs: # top\n  "sign-and-notarize": # release\n    environment: "macos-release" # protected\n    env:\n      S: ${{ secrets.OK }}\n  build:\n    # secrets.COMMENTED_OUT\n    steps: []\n'
+    )
+    # Block-scalar line starting with '#' is data, NOT a YAML comment, so secret ref must fail.
+    _expect_fail(
+        lambda: check_release_workflow_isolation(
+            "jobs:\n  build:\n    env:\n      REVIEW_FIXTURE: |\n        # ${{ secrets.REVIEW_FIXTURE }}\n    steps: []\n  sign-and-notarize:\n    environment: macos-release\n"
+        ),
+        "block-scalar hash secret in build env",
+    )
+    # Workflow-level block-scalar secret ref starting with '#' must fail.
+    _expect_fail(
+        lambda: check_release_workflow_isolation(
+            "env:\n  FIXTURE: >-\n    # ${{ secrets.TOP }}\njobs:\n  build:\n    steps: []\n  sign-and-notarize:\n    environment: macos-release\n"
+        ),
+        "workflow-level block-scalar hash secret",
+    )
+    # Quoted string containing '#' and secret ref must fail.
+    _expect_fail(
+        lambda: check_release_workflow_isolation(
+            'jobs:\n  build:\n    env:\n      K: "# ${{ secrets.QUOTED }}"\n    steps: []\n  sign-and-notarize:\n    environment: macos-release\n'
+        ),
+        "quoted hash secret in build env",
+    )
+    # Apostrophe in plain scalar must not poison quote tracking for following lines.
+    _expect_fail(
+        lambda: check_release_workflow_isolation(
+            "jobs:\n  build:\n    name: Verify app's bundle\n    env:\n      K: |\n        # ${{ secrets.AFTER_APOS }}\n  sign-and-notarize:\n    environment: macos-release\n"
+        ),
+        "apostrophe before block scalar secret",
+    )
+    # 4-space indented jobs must be accepted when clean and rejected when leaking secrets.
+    check_release_workflow_isolation(
+        "jobs:\n    build:\n        runs-on: macos-15\n        steps: []\n    sign-and-notarize:\n        environment: macos-release\n        steps: []\n"
+    )
+    _expect_fail(
+        lambda: check_release_workflow_isolation(
+            "jobs:\n    build:\n        env:\n            K: ${{ secrets.FOUR_SPACE }}\n    sign-and-notarize:\n        environment: macos-release\n"
+        ),
+        "4-space build secret leak",
+    )
+    # Flow-style job headers must be accepted when clean and rejected when leaking secrets.
+    check_release_workflow_isolation(
+        "jobs:\n  build: {runs-on: macos-15, steps: []}\n  sign-and-notarize: {environment: macos-release, steps: []}\n"
+    )
+    _expect_fail(
+        lambda: check_release_workflow_isolation(
+            "jobs:\n  build: {runs-on: macos-15, env: {K: ${{ secrets.FLOW }}}}\n  sign-and-notarize: {environment: macos-release, steps: []}\n"
+        ),
+        "flow-style build secret leak",
+    )
+    # Fake environment: macos-release inside a block scalar must not satisfy signing guard.
+    _expect_fail(
+        lambda: check_release_workflow_isolation(
+            "jobs:\n  build:\n    steps: []\n  sign-and-notarize:\n    steps:\n      - run: |\n          environment: macos-release\n"
+        ),
+        "block-scalar fake environment",
+    )
+    # 1A: Space-preceded quote in plain scalar (`Build '26`) must not poison `# '` comment stripping.
+    _expect_fail(
+        lambda: check_release_workflow_isolation(
+            "jobs:\n  build:\n    name: Build '26\n    env:\n      REVIEW_FIXTURE: | # '\n        # ${{ secrets.REVIEW_FIXTURE }}\n  sign-and-notarize:\n    environment: macos-release\n"
+        ),
+        "plain scalar quote poisoning secret leak",
+    )
+    # 1B: Space-preceded quote must not turn fake block-scalar environment into non-block code.
+    _expect_fail(
+        lambda: check_release_workflow_isolation(
+            "jobs:\n  build:\n    name: Build '26\n    steps: []\n  sign-and-notarize:\n    steps:\n      - run: | # '\n          environment: macos-release\n"
+        ),
+        "plain scalar quote poisoning fake environment",
+    )
+    # 1C: Plain scalar quote at top level must not prevent recognizing `jobs: # main`.
+    check_release_workflow_isolation(
+        "name: Release '26\njobs: # main\n  build:\n    steps: []\n  sign-and-notarize:\n    environment: macos-release\n"
+    )
+    # 2A: Nested step `with: environment: macos-release` must not satisfy signing guard.
+    _expect_fail(
+        lambda: check_release_workflow_isolation(
+            "jobs:\n  build:\n    steps: []\n  sign-and-notarize:\n    runs-on: macos-15\n    steps:\n      - uses: some/action@0000000000000000000000000000000000000000\n        with:\n          environment: macos-release\n"
+        ),
+        "nested step with environment bypass",
+    )
+    # 2B: Nested flow mapping `{env: {environment: macos-release}}` must not satisfy signing guard.
+    _expect_fail(
+        lambda: check_release_workflow_isolation(
+            "jobs:\n  build:\n    steps: []\n  sign-and-notarize: {runs-on: macos-15, env: {environment: macos-release}, steps: []}\n"
+        ),
+        "nested flow environment bypass",
+    )
+    # 2C: Multiline quoted string containing `environment: macos-release` must not satisfy signing guard.
+    _expect_fail(
+        lambda: check_release_workflow_isolation(
+            'jobs:\n  build:\n    steps: []\n  sign-and-notarize:\n    runs-on: macos-15\n    steps:\n      - name: "Deploy\n          environment: macos-release\n        "\n'
+        ),
+        "multiline quoted environment bypass",
+    )
+    # 3A: Unquoted key containing `:` or `#` (`foo:bar: |`, `foo#bar: |`) must preserve block scalar.
+    _expect_fail(
+        lambda: check_release_workflow_isolation(
+            "jobs:\n  build:\n    env:\n      foo:bar: |\n        # ${{ secrets.COLON_KEY }}\n  sign-and-notarize:\n    environment: macos-release\n"
+        ),
+        "colon key block scalar secret",
+    )
+    _expect_fail(
+        lambda: check_release_workflow_isolation(
+            "jobs:\n  build:\n    env:\n      foo#bar: |\n        # ${{ secrets.HASH_KEY }}\n  sign-and-notarize:\n    environment: macos-release\n"
+        ),
+        "hash key block scalar secret",
+    )
+    # 3B: YAML tag (`!!str |`) and anchor (`&a |`) must preserve block scalar.
+    _expect_fail(
+        lambda: check_release_workflow_isolation(
+            "jobs:\n  build:\n    env:\n      REVIEW_FIXTURE: !!str |\n        # ${{ secrets.TAGGED }}\n  sign-and-notarize:\n    environment: macos-release\n"
+        ),
+        "tagged block scalar secret",
+    )
+    _expect_fail(
+        lambda: check_release_workflow_isolation(
+            "jobs:\n  build:\n    env:\n      REVIEW_FIXTURE: &a |\n        # ${{ secrets.ANCHORED }}\n  sign-and-notarize:\n    environment: macos-release\n"
+        ),
+        "anchored block scalar secret",
+    )
+    # 4: Real comment aligned with `run:` key inside `- run: |` ends the block scalar.
+    check_release_workflow_isolation(
+        'jobs:\n  build:\n    steps:\n      - run: |\n          echo "ok"\n        # Documentation example: ${{ secrets.NOT_A_SECRET }}\n        shell: bash\n  sign-and-notarize:\n    environment: macos-release\n'
+    )
+    # Explicit indent indicator `|2`: content at parent+2 is preserved; comment at parent+1 ends block.
+    check_release_workflow_isolation(
+        "jobs:\n  build:\n    env:\n      DOC: |2\n        ok\n       # ${{ secrets.COMMENT_AFTER_EXPLICIT }}\n  sign-and-notarize:\n    environment: macos-release\n"
+    )
+    _expect_fail(
+        lambda: check_release_workflow_isolation(
+            "jobs:\n  build:\n    env:\n      DOC: |2\n        # ${{ secrets.INSIDE_EXPLICIT }}\n  sign-and-notarize:\n    environment: macos-release\n"
+        ),
+        "explicit indent block scalar secret",
+    )
+    # Multiline flow-style `sign-and-notarize` with direct `environment: macos-release` passes.
+    check_release_workflow_isolation(
+        "jobs:\n  build: { runs-on: macos-15, steps: [] }\n  sign-and-notarize: {\n    runs-on: macos-15,\n    environment: macos-release,\n    steps: []\n  }\n"
+    )
+    # Mismatched quotes on `environment:` must fail.
+    _expect_fail(
+        lambda: check_release_workflow_isolation(
+            "jobs:\n  build:\n    steps: []\n  sign-and-notarize:\n    environment: 'macos-release\"\n"
+        ),
+        "mismatched quotes on environment",
+    )
+    # Duplicate top-level `jobs:` key must fail.
+    _expect_fail(
+        lambda: check_release_workflow_isolation(
+            "jobs:\n  build:\n    env:\n      K: ${{ secrets.X }}\njobs:\n  build:\n    steps: []\n  sign-and-notarize:\n    environment: macos-release\n"
+        ),
+        "duplicate top-level jobs key",
+    )
+    # Round-2 1A: Comma before quote inside block-context plain scalar must not poison comment stripping.
+    _expect_fail(
+        lambda: check_release_workflow_isolation(
+            "jobs:\n  build:\n    name: Build arm64, '26\n    env:\n      REVIEW_FIXTURE: | # '\n        # ${{ secrets.COMMA_QUOTE_BYPASS }}\n  sign-and-notarize:\n    environment: macos-release\n"
+        ),
+        "comma-quote plain scalar secret bypass",
+    )
+    _expect_fail(
+        lambda: check_release_workflow_isolation(
+            'jobs:\n  build:\n    name: Build arm64, "26\n    steps: []\n  sign-and-notarize:\n    steps:\n      - run: | # "\n          environment: macos-release\n'
+        ),
+        "comma-double-quote fake environment bypass",
+    )
+    # Round-2 2: Apostrophes in flow-context plain scalars must not hide `{`/`}` and promote nested `environment:`.
+    _expect_fail(
+        lambda: check_release_workflow_isolation(
+            "jobs:\n  build:\n    steps: []\n  sign-and-notarize: {\n    name: a's,\n    env: { x: b'c, environment: macos-release, y: d'e },\n    z: f'g\n  }\n"
+        ),
+        "flow apostrophe nested environment bypass",
+    )
+    # Valid flow mapping with apostrophe in plain scalar value must pass.
+    check_release_workflow_isolation(
+        "jobs:\n  build: { steps: [] }\n  sign-and-notarize: { note: app's, environment: macos-release }\n"
+    )
+    # Unquoted keys containing comma or brackets before block scalar must preserve `# secrets`.
+    _expect_fail(
+        lambda: check_release_workflow_isolation(
+            "jobs:\n  build:\n    env:\n      foo,bar: |\n        # ${{ secrets.COMMA_KEY }}\n  sign-and-notarize:\n    environment: macos-release\n"
+        ),
+        "comma key block scalar secret",
+    )
+    _expect_fail(
+        lambda: check_release_workflow_isolation(
+            "jobs:\n  build:\n    env:\n      foo[0]: |\n        # ${{ secrets.BRACKET_KEY }}\n  sign-and-notarize:\n    environment: macos-release\n"
+        ),
+        "bracket key block scalar secret",
+    )
+    # Duplicate `environment:` key inside signing job must fail.
+    _expect_fail(
+        lambda: check_release_workflow_isolation(
+            "jobs:\n  build:\n    steps: []\n  sign-and-notarize:\n    environment: macos-release\n    environment: other\n"
+        ),
+        "duplicate environment key",
+    )
+    # Escape ordering in double-quoted scalar helper.
+    assert _unquote_yaml_scalar(r'"\\"') == "\\"
+    assert _unquote_yaml_scalar(r'"a\"b"') == 'a"b'
+    # Round-3: Embedded `":'` in plain scalars must not trigger quote mode after `:`.
+    _expect_fail(
+        lambda: check_release_workflow_isolation(
+            'jobs:\n  build:\n    name: See "note":\'26\n    env:\n      REVIEW_FIXTURE: | # \'\n        # ${{ secrets.BYPASS }}\n  sign-and-notarize:\n    environment: macos-release\n'
+        ),
+        "embedded quote-colon-quote secret bypass",
+    )
+    _expect_fail(
+        lambda: check_release_workflow_isolation(
+            "jobs:\n  build:\n    steps: []\n  sign-and-notarize: {\n    name: a\":'b,\n    env: { x: c'd, environment: macos-release, y: e\":'f },\n    z: g'h\n  }\n"
+        ),
+        "flow embedded quote-colon-quote bypass",
+    )
+    # Valid JSON-style quoted key/value with no space after colon passes.
+    check_release_workflow_isolation(
+        'jobs:\n  "build":{"steps":[]}\n  "sign-and-notarize":{"environment":"macos-release","steps":[]}\n'
     )
     # Char literal '"' must not turn wss:// into a stripped comment.
     _expect_fail(
