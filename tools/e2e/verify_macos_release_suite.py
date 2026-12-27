@@ -43,6 +43,7 @@ def main() -> int:
     report: list[dict[str, object]] = []
 
     run_step("Static contracts & Tier-5 security invariants", [py, "tools/e2e/verify_static_contracts.py"], report)
+    run_step("Static contracts verifier self-test", [py, "tools/e2e/verify_static_contracts.py", "--self-test"], report)
     run_step("Mach-O hardening verifier self-test", [py, "tools/e2e/verify_macho_hardening.py", "--self-test"], report)
     run_step("Version, header & Developer ID entitlements parity", [py, "tools/check-versions.py"], report)
     run_step("Deterministic Beam Drop AppIcon.icns check", [py, "tools/render-macos-assets.py", "--check"], report)

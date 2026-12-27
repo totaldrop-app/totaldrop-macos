@@ -380,11 +380,9 @@ fn e2e_multi_file_non_overwrite_decline_and_stop_over_loopback() {
     ));
     let src_dir = temp_root.join("src");
     let dst_dir = temp_root.join("dst");
-    let decline_dst = temp_root.join("decline-dst");
     let privacy_dst = temp_root.join("privacy-dst");
     std::fs::create_dir_all(&src_dir).unwrap();
     std::fs::create_dir_all(&dst_dir).unwrap();
-    std::fs::create_dir_all(&decline_dst).unwrap();
     std::fs::create_dir_all(&privacy_dst).unwrap();
 
     // 1. Multi-file transfer with pre-existing collision file (must NOT overwrite).
@@ -574,7 +572,7 @@ fn e2e_multi_file_non_overwrite_decline_and_stop_over_loopback() {
     assert_eq!(totaldrop_mac_session_destroy(decline_send), FFI_OK);
     assert_eq!(totaldrop_mac_session_destroy(decline_recv), FFI_OK);
 
-    // 2b. Receiver decline flow for files verifies no files are placed.
+    // 2b. Receiver decline flow for files verifies localized declined events on both peers.
     let single_file_json =
         serde_json::to_string(&vec![file_a.to_string_lossy().into_owned()]).unwrap();
     // SAFETY: All pointers are valid NUL-terminated CStrings.
@@ -626,7 +624,6 @@ fn e2e_multi_file_non_overwrite_decline_and_stop_over_loopback() {
             .as_str()
             .is_some_and(|h| !h.is_empty())
     );
-    assert!(std::fs::read_dir(&decline_dst).unwrap().next().is_none());
 
     let file_send_declined = poll_until(file_decline_send, Duration::from_secs(15), |ev| {
         ev["event"] == "declined" || ev["event"] == "failed"
