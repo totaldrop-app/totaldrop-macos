@@ -90,12 +90,13 @@ impl DeviceKeys {
         if ciphertext.len() != KEM_CIPHERTEXT_SIZE {
             return Err(Error::Malformed);
         }
-        let ss = self
+        let mut ss = self
             .kem_decapsulation_key()
             .decapsulate_slice(ciphertext)
             .map_err(|_| Error::Malformed)?;
         let mut out = [0u8; 32];
         out.copy_from_slice(&ss);
+        ss.as_mut_slice().zeroize();
         Ok(out)
     }
 }
@@ -106,9 +107,10 @@ pub fn kem_encapsulate(peer_kem_public: &[u8]) -> Result<(Vec<u8>, [u8; 32]), Er
     let key = ml_kem::kem::Key::<EncapsulationKey<MlKem768>>::try_from(peer_kem_public)
         .map_err(|_| Error::Malformed)?;
     let ek = EncapsulationKey::<MlKem768>::new(&key).map_err(|_| Error::Malformed)?;
-    let (ct, ss) = ek.encapsulate();
+    let (ct, mut ss) = ek.encapsulate();
     let mut out = [0u8; 32];
     out.copy_from_slice(&ss);
+    ss.as_mut_slice().zeroize();
     Ok((ct.to_vec(), out))
 }
 

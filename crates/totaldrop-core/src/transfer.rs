@@ -1308,7 +1308,12 @@ fn place_no_clobber(tmp: &Path, dir: &Path, name: &str) -> Result<PathBuf> {
         let candidate = dir.join(free_name(dir, name, &taken)?);
         match std::fs::hard_link(tmp, &candidate) {
             Ok(()) => {
-                std::fs::remove_file(tmp)?;
+                if let Err(err) = std::fs::remove_file(tmp)
+                    && err.kind() != std::io::ErrorKind::NotFound
+                {
+                    let _ = std::fs::remove_file(&candidate);
+                    return Err(err.into());
+                }
                 return Ok(candidate);
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -1442,10 +1447,7 @@ async fn receive_stream(
     ));
     // Opened right here, not on a blocking thread: an abort between an
     // asynchronous open finishing and the guard below would leave the file.
-    let std_file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&tmp_path)?;
+    let std_file = create_private_file(&tmp_path)?;
     // From here on the partial file goes away unless it is placed, also
     // when this task is aborted.
     let part = PartFile {
@@ -1518,6 +1520,19 @@ async fn receive_stream(
     }
 }
 
+/// Create a new private file (`0600` on Unix) without clobbering any existing
+/// path.
+fn create_private_file(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path)
+}
+
 /// Check the folder a receive will write into, before anything is shared:
 /// it must exist, be a folder and be writable. A symbolic link given as the
 /// folder itself is followed; nothing beneath it ever is. Returns the folder
@@ -1538,10 +1553,7 @@ pub fn check_destination(dest: &Path) -> Result<PathBuf> {
         ".totaldrop-check-{}",
         tag.iter().map(|b| format!("{b:02x}")).collect::<String>()
     ));
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&probe)?;
+    create_private_file(&probe)?;
     let _ = std::fs::remove_file(&probe);
     Ok(dest.to_path_buf())
 }
@@ -3538,5 +3550,40 @@ mod tests {
             "expected Error::Stopped after first chunk stop, got {err:?}"
         );
         assert_eq!(fired.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_staging_file_has_mode_0600_on_unix() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "totaldrop-core-mode-0600-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let part = dir.join(".totaldrop-test.part");
+
+        let file = create_private_file(&part).unwrap();
+        drop(file);
+
+        let mode = std::fs::symlink_metadata(&part)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            mode, 0o600,
+            "expected 0600 staging permissions, got {mode:o}"
+        );
+
+        let err = create_private_file(&part).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

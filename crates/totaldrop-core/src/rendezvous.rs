@@ -160,11 +160,17 @@ async fn recv(ws: &mut Ws) -> Result<ServerMessage> {
 }
 
 /// A reserved nameplate and the token that lets its holder claim it first.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct Allocation {
     /// The nameplate, the number at the start of the code.
     pub nameplate: u32,
     token: [u8; 16],
+}
+
+impl Drop for Allocation {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.token);
+    }
 }
 
 impl core::fmt::Debug for Allocation {
