@@ -71,11 +71,12 @@ jobs:
           python3 tools/render-homebrew-cask.py --self-test
       - name: Run Tier-5 static contract & Mach-O hardening verifier suite
         run: python3 tools/e2e/verify_macos_release_suite.py --mode static
-      - name: Validate packaging shell script syntax & 6 subplatform units
+      - name: Validate packaging shell script syntax, retry helper & 6 subplatform units
         run: |
           for script in target-*/*.sh; do
             bash -n "$script"
           done
+          bash tools/test-hdiutil-retry.sh
           python3 tools/verify-subplatforms.py
 
   macos-dual-arch:
