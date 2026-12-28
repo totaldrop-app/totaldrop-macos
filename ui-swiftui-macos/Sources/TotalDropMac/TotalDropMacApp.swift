@@ -345,6 +345,7 @@ public final class MacAppModel {
     private var activeSessionHandle: UInt64?
     private var pollingTask: Task<Void, Never>?
     private var pendingTeardownTasks: [UUID: Task<Void, Never>] = [:]
+    private var lateDestroyAckTasks: [UInt64: Task<Void, Never>] = [:]
     private var activeVerificationWords: [String] = []
     private var activeOfferIsText: Bool = false
     private var activeSessionIsSender: Bool = false
@@ -1224,7 +1225,7 @@ public final class MacAppModel {
             let bridgeRef = bridge
             let securityScopesRef = securityScopes
             let grace = stopNoticeGraceDuration
-            enqueueTeardown {
+            enqueueTeardown { [weak self] in
                 let deadline = ContinuousClock.now + grace
                 var sawTerminal = false
                 while ContinuousClock.now < deadline {
@@ -1244,13 +1245,20 @@ public final class MacAppModel {
                     try? await Task.sleep(for: .milliseconds(25))
                 }
                 _ = bridgeRef.destroySession(handle: handle)
-                await Self.awaitDestroyAck(
+                let needsLateWatcher = await Self.awaitDestroyAck(
                     bridge: bridgeRef,
                     handle: handle,
                     securityScopes: securityScopesRef,
                     grace: grace,
                     initiallyForced: !sawTerminal
                 )
+                if needsLateWatcher {
+                    self?.startLateDestroyAckWatcher(
+                        bridge: bridgeRef,
+                        handle: handle,
+                        securityScopes: securityScopesRef
+                    )
+                }
             }
         }
     }
@@ -1264,6 +1272,41 @@ public final class MacAppModel {
         pendingTeardownTasks[taskID] = task
     }
 
+    /// Continues polling `pollDestroySession` in the background after the bounded
+    /// UI/quit wait expires with `rc == 0`, so late Rust completion still releases
+    /// pinned security scopes without blocking quit or `awaitPendingTeardowns()`.
+    private func startLateDestroyAckWatcher(
+        bridge: any MacBridgeProtocol,
+        handle: UInt64,
+        securityScopes: SecurityScopeTracker
+    ) {
+        guard securityScopes.isPinned(session: handle), lateDestroyAckTasks[handle] == nil else {
+            return
+        }
+        let task = Task { @MainActor [weak self, weak securityScopes] in
+            defer { self?.lateDestroyAckTasks.removeValue(forKey: handle) }
+            while !Task.isCancelled {
+                guard let securityScopes, securityScopes.isPinned(session: handle) else {
+                    return
+                }
+                let rc = bridge.pollDestroySession(handle: handle, forceAbort: true)
+                if rc == 1 {
+                    securityScopes.unpin(session: handle)
+                    return
+                }
+                if rc != 0 {
+                    return
+                }
+                do {
+                    try await Task.sleep(for: .milliseconds(150))
+                } catch {
+                    return
+                }
+            }
+        }
+        lateDestroyAckTasks[handle] = task
+    }
+
     @MainActor
     private static func awaitDestroyAck(
         bridge: any MacBridgeProtocol,
@@ -1271,12 +1314,13 @@ public final class MacAppModel {
         securityScopes: SecurityScopeTracker,
         grace: Duration,
         initiallyForced: Bool
-    ) async {
+    ) async -> Bool {
         let cleanupDeadline = ContinuousClock.now + grace
         let forcedGrace = max(grace, .seconds(2))
         var forced = initiallyForced
         var forcedDeadline: ContinuousClock.Instant? = forced ? (ContinuousClock.now + forcedGrace) : nil
         var destroyRC: Int32 = 0
+        var cancelled = false
         while true {
             destroyRC = bridge.pollDestroySession(handle: handle, forceAbort: forced)
             if destroyRC != 0 {
@@ -1293,12 +1337,15 @@ public final class MacAppModel {
             do {
                 try await Task.sleep(for: .milliseconds(15))
             } catch {
+                cancelled = true
                 break
             }
         }
         if destroyRC == 1 {
             securityScopes.unpin(session: handle)
+            return false
         }
+        return destroyRC == 0 && !cancelled && securityScopes.isPinned(session: handle)
     }
 
     /// Whether bounded stop-notice teardown tasks are still running.
@@ -1612,14 +1659,21 @@ public final class MacAppModel {
                 let bridgeRef = bridge
                 let securityScopesRef = securityScopes
                 let grace = stopNoticeGraceDuration
-                enqueueTeardown {
-                    await Self.awaitDestroyAck(
+                enqueueTeardown { [weak self] in
+                    let needsLateWatcher = await Self.awaitDestroyAck(
                         bridge: bridgeRef,
                         handle: handle,
                         securityScopes: securityScopesRef,
                         grace: grace,
                         initiallyForced: false
                     )
+                    if needsLateWatcher {
+                        self?.startLateDestroyAckWatcher(
+                            bridge: bridgeRef,
+                            handle: handle,
+                            securityScopes: securityScopesRef
+                        )
+                    }
                 }
             }
         }
