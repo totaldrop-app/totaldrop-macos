@@ -48,7 +48,7 @@ let package = Package(
         ),
         .executableTarget(
             name: "TotalDropMac",
-            dependencies: ["CTotalDropMacFFI"],
+            dependencies: ["CTotalDropMacFFI", "FinderShareHandoff"],
             path: "Sources/TotalDropMac",
             swiftSettings: [
                 .swiftLanguageMode(.v6),
@@ -76,6 +76,7 @@ let package = Package(
             ],
             linkerSettings: [
                 .linkedFramework("Foundation"),
+                .linkedFramework("Security"),
             ]
         ),
         .executableTarget(

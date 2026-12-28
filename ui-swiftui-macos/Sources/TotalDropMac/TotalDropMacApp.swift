@@ -824,9 +824,49 @@ public final class MacAppModel {
         ingestHandoffEnvelope(envelope, nowUnixSecs: now, verifyOnDisk: verifyOnDisk)
     }
 
+    /// Hard upper bound matching Rust `totaldrop_core::MAX_TEXT` (`1 MiB`).
+    public nonisolated static let maxTextBytes: Int = 1_048_576
+
+    /// Wraps untrusted filenames and POSIX paths in Unicode LRI (`U+2066`) / PDI (`U+2069`)
+    /// so RTL layouts cannot visually reorder extensions or path segments (`M-07`).
+    public nonisolated static func isolateLTR(_ text: String) -> String {
+        "\u{2066}\(text)\u{2069}"
+    }
+
+    /// Returns `.rightToLeft` only when both the app layout is RTL and `text` actually contains
+    /// RTL script scalars; English-locked critical security strings stay `.leftToRight` (`M-07`).
+    public func effectiveLayoutDirection(for text: String) -> LayoutDirection {
+        guard layoutDirection == .rightToLeft else { return .leftToRight }
+        return Self.containsRTLScalars(text) ? .rightToLeft : .leftToRight
+    }
+
+    public nonisolated static func containsRTLScalars(_ text: String) -> Bool {
+        text.unicodeScalars.contains { scalar in
+            let v = scalar.value
+            return (0x0590...0x05FF).contains(v)
+                || (0x0600...0x06FF).contains(v)
+                || (0x0750...0x077F).contains(v)
+                || (0x08A0...0x08FF).contains(v)
+                || (0xFB50...0xFDFF).contains(v)
+                || (0xFE70...0xFEFF).contains(v)
+        }
+    }
+
+    /// Surfaces the localized `sendTextTooLong` banner when an external Service or clipboard
+    /// payload exceeds `MAX_TEXT` without allocating an FFI buffer copy (`L-14`).
+    public func reportOversizedExternalText() {
+        transientBanner = l10n.textTooLongMessage
+            ?? t("sendTextTooLong", fallback: "A text can be at most 1 MB. Send a longer one as a file.")
+    }
+
     /// Routes external plain text from macOS Services ("Send text with TotalDrop") through
     /// the Rust handoff encoder and `MAX_TEXT` / Bidi validator.
     public func handleExternalSharedText(_ rawText: String) {
+        let limit = Int(clamping: l10n.maxTextBytes ?? UInt64(Self.maxTextBytes))
+        if rawText.utf8.count > limit {
+            reportOversizedExternalText()
+            return
+        }
         let now = Self.currentUnixSeconds()
         guard let encoded = bridge.encodeHandoff(
             kind: "text",
@@ -1026,12 +1066,17 @@ public final class MacAppModel {
         securityScopes.releaseAll()
     }
 
-    /// Sanitizes an untrusted filename through Rust for safe UI rendering.
+    /// Sanitizes an untrusted filename through Rust for safe UI rendering,
+    /// failing closed to a safe placeholder if FFI sanitization fails or returns `nil` (`L-16`).
     public func displaySafeFilename(_ rawName: String) -> String {
-        bridge.sanitizeFilename(rawName)?.sanitized ?? rawName
+        if let result = bridge.sanitizeFilename(rawName), result.ok, !result.sanitized.isEmpty {
+            return result.sanitized
+        }
+        return "[invalid name]"
     }
 
-    /// Populates Send text from the macOS clipboard without clobbering already-typed text.
+    /// Populates Send text from the macOS clipboard without clobbering already-typed text
+    /// and pre-checks `MAX_TEXT` before allocating large editor buffers (`L-14`).
     public func loadClipboardIntoSendText() {
         if !textPayload.isEmpty {
             sendTextMode = true
@@ -1043,6 +1088,13 @@ public final class MacAppModel {
             return
         }
         if let clip = NSPasteboard.general.string(forType: .string), !clip.isEmpty {
+            let limit = Int(clamping: l10n.maxTextBytes ?? UInt64(Self.maxTextBytes))
+            if clip.utf8.count > limit {
+                sendTextMode = true
+                selectedTab = .send
+                reportOversizedExternalText()
+                return
+            }
             textPayload = clip
             sendTextMode = true
             selectedTab = .send
@@ -1174,13 +1226,21 @@ public final class MacAppModel {
             return
         }
         if !activeOfferIsText {
-            if let check = bridge.validateDestination(
+            let validation = bridge.validateDestination(
                 destinationFolder.path,
                 preferredLanguages: activePreferredLanguages,
                 numericLocale: numericLocale
-            ), !check.ok {
-                let headline = check.message ?? t("errorStorage", fallback: "A file could not be read or saved.")
-                finishSession(with: .failed(headline: headline, cause: nil, technicalDetail: "Destination validation rejected \(destinationFolder.path)."))
+            )
+            guard let validation, validation.ok else {
+                let headline = validation?.message
+                    ?? t("errorStorage", fallback: "A file could not be read or saved.")
+                finishSession(
+                    with: .failed(
+                        headline: headline,
+                        cause: nil,
+                        technicalDetail: "Destination validation rejected the configured download folder."
+                    )
+                )
                 return
             }
             try? FileManager.default.createDirectory(at: destinationFolder, withIntermediateDirectories: true)
@@ -1910,11 +1970,12 @@ struct MacSettingsView: View {
                 }
 
                 VStack(alignment: .leading, spacing: 6) {
-                    Text(model.destinationDisplayPath)
+                    Text(MacAppModel.isolateLTR(model.destinationDisplayPath))
                         .font(.caption.monospaced())
                         .foregroundStyle(.secondary)
                         .lineLimit(2)
                         .truncationMode(.middle)
+                        .environment(\.layoutDirection, .leftToRight)
                     HStack {
                         Button {
                             model.chooseDestinationFolderWithPanel()

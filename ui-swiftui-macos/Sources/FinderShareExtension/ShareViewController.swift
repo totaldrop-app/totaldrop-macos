@@ -14,11 +14,13 @@ private struct ShareExtensionBundlePayload: Decodable, Sendable {
     let locale: String
     let isRtl: Bool
     let strings: [String: String]
+    let textTooLongMessage: String?
 
     enum CodingKeys: String, CodingKey {
         case locale
         case isRtl
         case strings
+        case textTooLongMessage
     }
 }
 
@@ -51,7 +53,7 @@ private enum ShareExtensionRustBridge {
         {
             return decoded
         }
-        return ShareExtensionBundlePayload(locale: "en", isRtl: false, strings: [:])
+        return ShareExtensionBundlePayload(locale: "en", isRtl: false, strings: [:], textTooLongMessage: nil)
     }
 
     static func encodeHandoff(
@@ -138,8 +140,12 @@ private final class FinderShareSheetState {
 @objc(TotalDropShareViewController)
 @MainActor
 public final class ShareViewController: NSViewController {
+    private static let maxAttachments = 10_000
+    private static let maxTextBytes = 1_048_576
+
     private let l10n = ShareExtensionRustBridge.loadL10nBundle()
     private let sheetState = FinderShareSheetState()
+    private var extractionTask: Task<Void, Never>?
 
     override public var nibName: NSNib.Name? {
         nil
@@ -155,15 +161,22 @@ public final class ShareViewController: NSViewController {
             )
             .environment(\.layoutDirection, l10n.isRtl ? .rightToLeft : .leftToRight)
         )
-        container.frame = NSRect(x: 0, y: 0, width: 420, height: 220)
+        container.frame = NSRect(x: 0, y: 0, width: 440, height: 240)
         self.view = container
     }
 
     override public func viewDidLoad() {
         super.viewDidLoad()
-        Task { @MainActor in
-            await extractSharedItems()
+        extractionTask?.cancel()
+        extractionTask = Task { @MainActor [weak self] in
+            await self?.extractSharedItems()
         }
+    }
+
+    override public func viewWillDisappear() {
+        super.viewWillDisappear()
+        extractionTask?.cancel()
+        extractionTask = nil
     }
 
     private func extractSharedItems() async {
@@ -172,25 +185,77 @@ public final class ShareViewController: NSViewController {
 
         var collectedURLs: [URL] = []
         var collectedTexts: [String] = []
+        var totalTextBytes = 0
+        var textExceededLimit = false
+        var tooManyAttachments = false
+        var processedAttachments = 0
 
         for item in items {
+            if Task.isCancelled { return }
             for provider in item.attachments ?? [] {
+                if Task.isCancelled { return }
+                if processedAttachments >= Self.maxAttachments {
+                    tooManyAttachments = true
+                    break
+                }
+                processedAttachments += 1
                 if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
                     if let url = await Self.loadFileURL(from: provider) {
                         collectedURLs.append(url)
                     }
-                } else if provider.hasItemConformingToTypeIdentifier(UTType.plainText.identifier) {
-                    if let text = await Self.loadPlainText(from: provider), !text.isEmpty {
-                        collectedTexts.append(text)
+                } else if collectedURLs.isEmpty,
+                          !textExceededLimit,
+                          provider.hasItemConformingToTypeIdentifier(UTType.plainText.identifier)
+                {
+                    let remaining = Self.maxTextBytes - totalTextBytes
+                    switch await Self.loadBoundedPlainText(from: provider, maxBytes: remaining) {
+                    case .text(let text):
+                        if !text.isEmpty {
+                            let sep = collectedTexts.isEmpty ? 0 : 1
+                            if totalTextBytes + sep + text.utf8.count > Self.maxTextBytes {
+                                textExceededLimit = true
+                            } else {
+                                totalTextBytes += sep + text.utf8.count
+                                collectedTexts.append(text)
+                            }
+                        }
+                    case .tooLong:
+                        textExceededLimit = true
+                    case .none:
+                        break
                     }
                 }
             }
+            if tooManyAttachments {
+                break
+            }
         }
 
-        sheetState.fileURLs = collectedURLs
-        if collectedURLs.isEmpty && !collectedTexts.isEmpty {
-            sheetState.sharedText = collectedTexts.joined(separator: "\n")
+        if Task.isCancelled { return }
+        if tooManyAttachments {
+            sheetState.fileURLs = []
+            sheetState.sharedText = nil
+            sheetState.errorMessage = l10n.strings["sendAddFailed"]
+                ?? "The files could not be added."
+            return
         }
+        sheetState.fileURLs = collectedURLs
+        if collectedURLs.isEmpty {
+            if textExceededLimit {
+                sheetState.sharedText = nil
+                sheetState.errorMessage = l10n.textTooLongMessage
+                    ?? l10n.strings["sendAddFailed"]
+                    ?? "The files could not be added."
+            } else if !collectedTexts.isEmpty {
+                sheetState.sharedText = collectedTexts.joined(separator: "\n")
+            }
+        }
+    }
+
+    private enum BoundedTextLoad: Sendable {
+        case text(String)
+        case tooLong
+        case none
     }
 
     private static func loadFileURL(from provider: NSItemProvider) async -> URL? {
@@ -199,6 +264,7 @@ public final class ShareViewController: NSViewController {
                 if let url = item as? URL, url.isFileURL {
                     continuation.resume(returning: url)
                 } else if let data = item as? Data,
+                          data.count <= 8_192,
                           let url = URL(dataRepresentation: data, relativeTo: nil),
                           url.isFileURL
                 {
@@ -210,17 +276,32 @@ public final class ShareViewController: NSViewController {
         }
     }
 
-    private static func loadPlainText(from provider: NSItemProvider) async -> String? {
-        await withCheckedContinuation { continuation in
+    private static func loadBoundedPlainText(
+        from provider: NSItemProvider,
+        maxBytes: Int
+    ) async -> BoundedTextLoad {
+        return await withCheckedContinuation { continuation in
             provider.loadItem(forTypeIdentifier: UTType.plainText.identifier, options: nil) { @Sendable item, _ in
                 if let text = item as? String {
-                    continuation.resume(returning: text)
-                } else if let data = item as? Data,
-                          let text = String(data: data, encoding: .utf8)
-                {
-                    continuation.resume(returning: text)
+                    if text.isEmpty {
+                        continuation.resume(returning: .none)
+                    } else if maxBytes <= 0 || text.utf8.count > maxBytes {
+                        continuation.resume(returning: .tooLong)
+                    } else {
+                        continuation.resume(returning: .text(text))
+                    }
+                } else if let data = item as? Data {
+                    if data.isEmpty {
+                        continuation.resume(returning: .none)
+                    } else if maxBytes <= 0 || data.count > maxBytes {
+                        continuation.resume(returning: .tooLong)
+                    } else if let text = String(data: data, encoding: .utf8) {
+                        continuation.resume(returning: .text(text))
+                    } else {
+                        continuation.resume(returning: .none)
+                    }
                 } else {
-                    continuation.resume(returning: nil)
+                    continuation.resume(returning: .none)
                 }
             }
         }
@@ -258,7 +339,7 @@ public final class ShareViewController: NSViewController {
         guard let launchURL = URL(string: "totaldrop://share-handoff"),
               NSWorkspace.shared.open(launchURL)
         else {
-            _ = Darwin.unlink(writtenURL.path)
+            FinderShareHandoffWriter.unlinkHandoffFileSafely(at: writtenURL)
             sheetState.errorMessage = failureMessage
             return
         }
@@ -266,6 +347,8 @@ public final class ShareViewController: NSViewController {
     }
 
     private func cancelExtension() {
+        extractionTask?.cancel()
+        extractionTask = nil
         let cancelError = NSError(domain: NSCocoaErrorDomain, code: NSUserCancelledError)
         extensionContext?.cancelRequest(withError: cancelError)
     }
@@ -281,46 +364,69 @@ private struct FinderShareSheetView: View {
         l10n.strings[key] ?? fallback
     }
 
+    private var headerTitle: String {
+        if state.fileURLs.isEmpty && (state.sharedText?.isEmpty == false) {
+            return t("sendText", fallback: "Send text")
+        }
+        return t("sendTitle", fallback: "Send files")
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
+        VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: 12) {
                 Image(systemName: "arrow.up.arrow.down.circle.fill")
                     .font(.system(size: 32))
                     .foregroundStyle(.tint)
+                    .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(t("sendTitle", fallback: "Send files"))
+                    Text(headerTitle)
                         .font(.headline)
+                        .accessibilityAddTraits(.isHeader)
                     Text(t("appTagline", fallback: "Any file, to anyone, anywhere."))
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
 
-            Text(t("homeFooter", fallback: "End-to-end encrypted. No account, no email, no phone number."))
-                .font(.callout)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+            if state.isLoading {
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text(t("sendPreparing", fallback: "Preparing your files…"))
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
+            } else {
+                Text(t("homeFooter", fallback: "End-to-end encrypted. No account, no email, no phone number."))
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
 
             if let errorMessage = state.errorMessage, !errorMessage.isEmpty {
-                Text(errorMessage)
+                Label(errorMessage, systemImage: "exclamationmark.triangle.fill")
                     .font(.footnote)
                     .foregroundStyle(.red)
                     .fixedSize(horizontal: false, vertical: true)
             }
 
-            Spacer()
+            Spacer(minLength: 8)
 
             HStack {
                 Button(t("cancel", fallback: "Cancel"), action: onCancel)
                     .keyboardShortcut(.cancelAction)
+                    .accessibilityLabel(t("cancel", fallback: "Cancel"))
                 Spacer()
                 Button(t("homeSendTitle", fallback: "Send"), action: onSend)
                     .buttonStyle(.borderedProminent)
                     .keyboardShortcut(.defaultAction)
                     .disabled(!state.canHandOff)
+                    .accessibilityLabel(headerTitle)
             }
         }
         .padding(20)
+        .frame(minWidth: 380, idealWidth: 440, minHeight: 200)
         .background(.regularMaterial)
     }
 }

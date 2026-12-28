@@ -3,6 +3,7 @@
 
 import AppKit
 import Darwin
+import FinderShareHandoff
 import Foundation
 import UserNotifications
 
@@ -16,10 +17,11 @@ public enum MacHandoffConsumeResult: Equatable, Sendable {
 /// Atomic `0600` file-based handoff channel between `FinderShareExtension.appex`,
 /// macOS Services, and `TotalDropMac`.
 ///
-/// Prefers the shared App Group container (`group.app.totaldrop.mac`) when authorized
-/// by an embedded provisioning profile (avoiding macOS 14+ App Data prompts), and
-/// falls back to per-user Application Support plus the extension container path with
-/// explicit `EPERM`/`EACCES` error reporting if macOS App Data consent is denied.
+/// Prefers the shared App Group container (`group.app.totaldrop.mac`) only when authorized
+/// by an embedded `com.apple.security.application-groups` entitlement (avoiding macOS 14+
+/// App Data prompts), and falls back to per-user Application Support plus the extension
+/// container path with explicit `EPERM`/`EACCES` error reporting if macOS App Data consent
+/// is denied.
 public final class MacHandoffStore: @unchecked Sendable {
     public static let appGroupSuiteName = "group.app.totaldrop.mac"
     public static let envelopeKey = "pendingFinderHandoffEnvelope"
@@ -56,9 +58,9 @@ public final class MacHandoffStore: @unchecked Sendable {
     }
 
     /// App Group shared container handoff path (`group.app.totaldrop.mac/TotalDrop/handoff.json`)
-    /// when both app and extension carry an authorized provisioning profile.
+    /// only when the current process carries a matching App Group entitlement (`L-19`).
     public static func appGroupHandoffFileURL(suiteName: String = MacHandoffStore.appGroupSuiteName) -> URL? {
-        guard let groupRoot = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: suiteName) else {
+        guard let groupRoot = FinderShareHandoffWriter.validatedAppGroupContainerURL(suiteName: suiteName) else {
             return nil
         }
         return groupRoot
@@ -87,74 +89,12 @@ public final class MacHandoffStore: @unchecked Sendable {
     }
 
     /// Writes a Rust-encoded handoff envelope atomically with `0700` directory and
-    /// owner-only `0600` file permissions using `O_NOFOLLOW` + POSIX `rename(2)`.
+    /// owner-only `0600` file permissions using pinned `*at` (`O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`)
+    /// + `st_uid` checks + POSIX `renameat(2)`.
     @discardableResult
     public func writeEnvelope(_ envelopeJSON: String) -> Bool {
         lock.withLock {
-            let data = Data(envelopeJSON.utf8)
-            guard !data.isEmpty, data.count <= Self.maxEnvelopeBytes else {
-                return false
-            }
-
-            let fm = FileManager.default
-            let dir = fileURL.deletingLastPathComponent()
-            var dirStat = stat()
-            if Darwin.lstat(dir.path, &dirStat) == 0 {
-                guard (dirStat.st_mode & S_IFMT) == S_IFDIR else {
-                    return false
-                }
-                _ = Darwin.chmod(dir.path, mode_t(0o700))
-            } else {
-                do {
-                    try fm.createDirectory(
-                        at: dir,
-                        withIntermediateDirectories: true,
-                        attributes: [.posixPermissions: 0o700]
-                    )
-                } catch {
-                    return false
-                }
-                guard Darwin.lstat(dir.path, &dirStat) == 0,
-                      (dirStat.st_mode & S_IFMT) == S_IFDIR
-                else {
-                    return false
-                }
-                _ = Darwin.chmod(dir.path, mode_t(0o700))
-            }
-
-            let tmpURL = dir.appendingPathComponent(".handoff-\(UUID().uuidString).tmp", isDirectory: false)
-            let fd = Darwin.open(tmpURL.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, mode_t(0o600))
-            guard fd >= 0 else {
-                return false
-            }
-
-            _ = Darwin.fchmod(fd, mode_t(0o600))
-            var written = 0
-            let writeOK = data.withUnsafeBytes { rawBuf -> Bool in
-                guard let basePtr = rawBuf.baseAddress else { return false }
-                while written < rawBuf.count {
-                    let n = Darwin.write(fd, basePtr.advanced(by: written), rawBuf.count - written)
-                    if n > 0 {
-                        written += n
-                    } else if n < 0 && Darwin.errno == EINTR {
-                        continue
-                    } else {
-                        return false
-                    }
-                }
-                return true
-            }
-            let closeOK = Darwin.close(fd) == 0
-            guard writeOK && closeOK else {
-                _ = Darwin.unlink(tmpURL.path)
-                return false
-            }
-
-            if Darwin.rename(tmpURL.path, fileURL.path) != 0 {
-                _ = Darwin.unlink(tmpURL.path)
-                return false
-            }
-            return true
+            FinderShareHandoffWriter.writeHandoffEnvelopeToFile(envelopeJSON, fileURL: fileURL)
         }
     }
 
@@ -192,7 +132,8 @@ public final class MacHandoffStore: @unchecked Sendable {
     }
 
     /// Consumes and deletes the pending handoff envelope atomically (single-use anti-replay)
-    /// using atomic rename claim, `O_NOFOLLOW`, `fstat` regular-file + `2 MiB` size cap, and bounded reads.
+    /// using atomic `renameat` claim, `O_NOFOLLOW | O_CLOEXEC`, `fstat` regular-file + owner + `2 MiB` cap,
+    /// and bounded reads.
     public func consumeEnvelope() -> String? {
         if case .envelope(let text) = consumeEnvelopeDetailed() {
             return text
@@ -205,15 +146,39 @@ public final class MacHandoffStore: @unchecked Sendable {
         afterClaimForTesting: () -> Void
     ) -> MacHandoffConsumeResult {
         let path = url.path
-        let claimedURL = url
-            .deletingLastPathComponent()
-            .appendingPathComponent(".handoff-claimed-\(UUID().uuidString).tmp", isDirectory: false)
-        let claimedPath = claimedURL.path
+        let fileName = url.lastPathComponent
+        guard !fileName.isEmpty, fileName != ".", fileName != "..", !fileName.contains("/") else {
+            return .empty
+        }
+        let dirURL = url.deletingLastPathComponent()
+        let dirFd = Darwin.open(dirURL.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        if dirFd < 0 {
+            let err = Darwin.errno
+            if err == EPERM || err == EACCES {
+                return .permissionDenied(path: path)
+            }
+            return .empty
+        }
+        defer { _ = Darwin.close(dirFd) }
+
+        let uid = Darwin.getuid()
+        var dirStat = stat()
+        guard Darwin.fstat(dirFd, &dirStat) == 0,
+              (dirStat.st_mode & S_IFMT) == S_IFDIR,
+              dirStat.st_uid == uid
+        else {
+            return .empty
+        }
+
+        // Sweep orphaned `.handoff-*.tmp` / `.handoff-claimed-*.tmp` files older than the TTL (`L-13`).
+        _ = FinderShareHandoffWriter.sweepExpiredTempFiles(dirFd: dirFd)
+
+        let claimedName = ".handoff-claimed-\(UUID().uuidString).tmp"
 
         // Single-use anti-replay + cross-process race safety: atomically claim the
-        // pending handoff file before opening it so a newer envelope published by
-        // FinderShareExtension at `path` is never unlinked or overwritten.
-        if Darwin.rename(path, claimedPath) != 0 {
+        // pending handoff file strictly within the pinned `dirFd` before opening it so a newer
+        // envelope published by FinderShareExtension at `fileName` is never unlinked or overwritten.
+        if Darwin.renameat(dirFd, fileName, dirFd, claimedName) != 0 {
             let err = Darwin.errno
             if err == EPERM || err == EACCES {
                 return .permissionDenied(path: path)
@@ -223,29 +188,29 @@ public final class MacHandoffStore: @unchecked Sendable {
 
         afterClaimForTesting()
 
-        let fd = Darwin.open(claimedPath, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+        let fd = Darwin.openat(dirFd, claimedName, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
         if fd < 0 {
             let err = Darwin.errno
             if err == ELOOP {
                 // Remove symlink placed at the handoff path without following it.
-                _ = Darwin.unlink(claimedPath)
+                _ = Darwin.unlinkat(dirFd, claimedName, 0)
                 return .empty
             }
             if err == EPERM || err == EACCES {
                 // Atomically restore the unreadable entry only if no newer envelope
-                // has been published at `path` in the meantime.
-                if Darwin.renamex_np(claimedPath, path, UInt32(RENAME_EXCL)) != 0,
+                // has been published at `fileName` in the meantime.
+                if Darwin.renameatx_np(dirFd, claimedName, dirFd, fileName, UInt32(RENAME_EXCL)) != 0,
                    Darwin.errno == EEXIST
                 {
-                    if Darwin.unlink(claimedPath) != 0,
+                    if Darwin.unlinkat(dirFd, claimedName, 0) != 0,
                        Darwin.errno == EPERM || Darwin.errno == EISDIR
                     {
-                        _ = Darwin.rmdir(claimedPath)
+                        _ = Darwin.unlinkat(dirFd, claimedName, AT_REMOVEDIR)
                     }
                 }
                 return .permissionDenied(path: path)
             }
-            _ = Darwin.unlink(claimedPath)
+            _ = Darwin.unlinkat(dirFd, claimedName, 0)
             return .empty
         }
         defer {
@@ -255,19 +220,20 @@ public final class MacHandoffStore: @unchecked Sendable {
         var st = stat()
         let fstatOK = Darwin.fstat(fd, &st) == 0
         guard fstatOK,
-              (st.st_mode & S_IFMT) == S_IFREG
+              (st.st_mode & S_IFMT) == S_IFREG,
+              st.st_uid == uid
         else {
             if fstatOK && (st.st_mode & S_IFMT) == S_IFDIR {
-                if Darwin.rmdir(claimedPath) != 0 {
-                    _ = Darwin.renamex_np(claimedPath, path, UInt32(RENAME_EXCL))
+                if Darwin.unlinkat(dirFd, claimedName, AT_REMOVEDIR) != 0 {
+                    _ = Darwin.renameatx_np(dirFd, claimedName, dirFd, fileName, UInt32(RENAME_EXCL))
                 }
             } else {
-                _ = Darwin.unlink(claimedPath)
+                _ = Darwin.unlinkat(dirFd, claimedName, 0)
             }
             return .empty
         }
 
-        if Darwin.unlink(claimedPath) != 0 {
+        if Darwin.unlinkat(dirFd, claimedName, 0) != 0 {
             let err = Darwin.errno
             if err == EPERM || err == EACCES {
                 return .permissionDenied(path: path)
@@ -333,14 +299,26 @@ public final class MacHandoffStore: @unchecked Sendable {
 ///
 /// Always consults Rust (`totaldrop_mac_plan_notification_json`) before scheduling,
 /// suppresses foreground and progress spam, never exposes received plaintext or
-/// English technical error details, and skips `UNUserNotificationCenter.current()`
+/// English technical error details, queues notifications arriving while the first
+/// permission prompt is in flight (`L-18`), and skips `UNUserNotificationCenter.current()`
 /// when running inside headless `swift test` bundles without an `.app` proxy.
 @MainActor
 public final class MacNotificationService {
+    private enum AuthorizationState {
+        case notRequested
+        case requesting
+        case resolved(granted: Bool)
+    }
+
+    private static let maxPendingNotifications = 8
+
     private let bridge: any MacBridgeProtocol
     private let isAppBundleRuntime: Bool
     private let onPlanEvaluated: (@MainActor (RustNotificationPlan) -> Void)?
-    private var authorizationRequested = false
+    private let requestAuthorizationHandler: (@MainActor (@escaping @Sendable (Bool) -> Void) -> Void)?
+    private let deliverHandler: (@MainActor (RustNotificationPlan) -> Void)?
+    private var authorizationState: AuthorizationState = .notRequested
+    private var pendingPlans: [RustNotificationPlan] = []
 
     public init(
         bridge: any MacBridgeProtocol,
@@ -350,6 +328,21 @@ public final class MacNotificationService {
         self.bridge = bridge
         self.isAppBundleRuntime = isAppBundleRuntime
         self.onPlanEvaluated = onPlanEvaluated
+        self.requestAuthorizationHandler = nil
+        self.deliverHandler = nil
+    }
+
+    internal init(
+        bridge: any MacBridgeProtocol,
+        requestAuthorization: @escaping @MainActor (@escaping @Sendable (Bool) -> Void) -> Void,
+        deliver: @escaping @MainActor (RustNotificationPlan) -> Void,
+        onPlanEvaluated: (@MainActor (RustNotificationPlan) -> Void)? = nil
+    ) {
+        self.bridge = bridge
+        self.isAppBundleRuntime = true
+        self.onPlanEvaluated = onPlanEvaluated
+        self.requestAuthorizationHandler = requestAuthorization
+        self.deliverHandler = deliver
     }
 
     /// Evaluates a transfer event through Rust and schedules a macOS notification if permitted.
@@ -384,45 +377,91 @@ public final class MacNotificationService {
             return plan
         }
 
+        switch authorizationState {
+        case .notRequested:
+            authorizationState = .requesting
+            enqueuePendingPlan(plan)
+            if let requestAuthorizationHandler {
+                requestAuthorizationHandler { [weak self] granted in
+                    Task { @MainActor [weak self] in
+                        self?.finishAuthorization(granted: granted)
+                    }
+                }
+            } else {
+                UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { [weak self] granted, _ in
+                    Task { @MainActor [weak self] in
+                        self?.finishAuthorization(granted: granted)
+                    }
+                }
+            }
+        case .requesting:
+            enqueuePendingPlan(plan)
+        case .resolved:
+            deliverPlanWhenAuthorized(plan)
+        }
+        return plan
+    }
+
+    private func enqueuePendingPlan(_ plan: RustNotificationPlan) {
+        if pendingPlans.count >= Self.maxPendingNotifications {
+            pendingPlans.removeFirst()
+        }
+        pendingPlans.append(plan)
+    }
+
+    private func finishAuthorization(granted: Bool) {
+        authorizationState = .resolved(granted: granted)
+        let queued = pendingPlans
+        pendingPlans.removeAll()
+        guard granted else { return }
+        for plan in queued {
+            deliverPlan(plan)
+        }
+    }
+
+    private func deliverPlanWhenAuthorized(_ plan: RustNotificationPlan) {
+        if let deliverHandler {
+            if case .resolved(granted: true) = authorizationState {
+                deliverHandler(plan)
+            }
+            return
+        }
         let identifier = plan.identifier
         let title = plan.title
         let body = plan.body
-        let center = UNUserNotificationCenter.current()
-        if !authorizationRequested {
-            authorizationRequested = true
-            center.requestAuthorization(options: [.alert, .sound]) { @Sendable granted, _ in
-                guard granted else { return }
-                let content = UNMutableNotificationContent()
-                content.title = title
-                content.body = body
-                content.sound = .default
-                let request = UNNotificationRequest(
-                    identifier: identifier,
-                    content: content,
-                    trigger: nil
-                )
-                UNUserNotificationCenter.current().add(request, withCompletionHandler: nil)
-            }
-        } else {
-            center.getNotificationSettings { @Sendable settings in
-                switch settings.authorizationStatus {
-                case .authorized, .provisional, .ephemeral:
-                    let content = UNMutableNotificationContent()
-                    content.title = title
-                    content.body = body
-                    content.sound = .default
-                    let request = UNNotificationRequest(
-                        identifier: identifier,
-                        content: content,
-                        trigger: nil
-                    )
-                    UNUserNotificationCenter.current().add(request, withCompletionHandler: nil)
-                default:
-                    break
-                }
+        UNUserNotificationCenter.current().getNotificationSettings { @Sendable settings in
+            switch settings.authorizationStatus {
+            case .authorized, .provisional, .ephemeral:
+                Self.postLiveNotification(identifier: identifier, title: title, body: body)
+            default:
+                break
             }
         }
-        return plan
+    }
+
+    private func deliverPlan(_ plan: RustNotificationPlan) {
+        if let deliverHandler {
+            deliverHandler(plan)
+            return
+        }
+        Self.postLiveNotification(identifier: plan.identifier, title: plan.title, body: plan.body)
+    }
+
+    private nonisolated static func postLiveNotification(
+        identifier: String,
+        title: String,
+        body: String
+    ) {
+        let content = UNMutableNotificationContent()
+        content.title = title
+        content.body = body
+        content.sound = .default
+        let request = UNNotificationRequest(
+            identifier: identifier,
+            content: content,
+            trigger: nil
+        )
+        UNUserNotificationCenter.current().add(request, withCompletionHandler: nil)
     }
 }
 
@@ -433,6 +472,7 @@ public final class TotalDropServicesProvider: NSObject {
     private enum PendingItem {
         case files([URL])
         case text(String)
+        case oversizedText
     }
 
     private weak var model: MacAppModel?
@@ -464,6 +504,8 @@ public final class TotalDropServicesProvider: NSObject {
                 model.handleExternalFileURLs(urls, verifyOnDisk: true)
             case .text(let rawText):
                 model.handleExternalSharedText(rawText)
+            case .oversizedText:
+                model.reportOversizedExternalText()
             }
         }
         presentMainWindow()
@@ -497,7 +539,8 @@ public final class TotalDropServicesProvider: NSObject {
         }
     }
 
-    /// Handles selected-text Services (`public.utf8-plain-text`).
+    /// Handles selected-text Services (`public.utf8-plain-text`), enforcing `MAX_TEXT`
+    /// before queuing or forwarding to Rust FFI (`L-14`).
     @objc
     public func sendTextFromService(
         _ pboard: NSPasteboard,
@@ -507,6 +550,15 @@ public final class TotalDropServicesProvider: NSObject {
         _ = userData
         _ = error
         guard let rawText = pboard.string(forType: .string), !rawText.isEmpty else {
+            return
+        }
+        if rawText.utf8.count > MacAppModel.maxTextBytes {
+            if let model {
+                model.reportOversizedExternalText()
+                presentMainWindow()
+            } else {
+                pendingItems.append(.oversizedText)
+            }
             return
         }
         if let model {

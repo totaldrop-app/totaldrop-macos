@@ -4,6 +4,7 @@
 import AppKit
 import CTotalDropMacFFI
 import Darwin
+import FinderShareHandoff
 import Foundation
 import SwiftUI
 import Testing
@@ -23,6 +24,8 @@ final class MockSessionBridge: MacBridgeProtocol, @unchecked Sendable {
     var stoppedHandles: [UInt64] = []
     var destroyedHandles: [UInt64] = []
     var queuedEvents: [UInt64: [RustSessionEvent]] = [:]
+    var forceNilDestinationValidation = false
+    var forceNilSanitizeFilename = false
 
     func versionInfo() -> RustVersionInfo? { live.versionInfo() }
 
@@ -69,7 +72,8 @@ final class MockSessionBridge: MacBridgeProtocol, @unchecked Sendable {
     }
 
     func sanitizeFilename(_ rawName: String) -> RustSanitizedFilename? {
-        live.sanitizeFilename(rawName)
+        if forceNilSanitizeFilename { return nil }
+        return live.sanitizeFilename(rawName)
     }
 
     func sanitizeText(_ rawText: String) -> RustSanitizedText? {
@@ -121,7 +125,8 @@ final class MockSessionBridge: MacBridgeProtocol, @unchecked Sendable {
         preferredLanguages: [String],
         numericLocale: String?
     ) -> RustDestinationValidation? {
-        live.validateDestination(
+        if forceNilDestinationValidation { return nil }
+        return live.validateDestination(
             destPath,
             preferredLanguages: preferredLanguages,
             numericLocale: numericLocale
@@ -2138,5 +2143,145 @@ struct LinkAndShareTests {
         )
         #expect(inspected?.ok == true)
         #expect(inspected?.hasHiddenControls == true)
+    }
+
+    @Test("BiDi isolation, fail-closed destination & filename guards, and MAX_TEXT pre-check (M-07, L-12, L-14, L-16)")
+    @MainActor
+    func bidiIsolationFailClosedGuardsAndMaxTextPrecheck() {
+        let store = makeIsolatedStore()
+        defer { store.resetAll() }
+        let mock = MockSessionBridge()
+        let model = MacAppModel(
+            bridge: mock,
+            settingsStore: store,
+            preferredLanguages: ["ar-SA"],
+            numericLocale: "ar_SA"
+        )
+
+        // M-07: LRI/PDI isolation and effectiveLayoutDirection for English-locked security copy under RTL.
+        #expect(MacAppModel.isolateLTR("report.pdf") == "\u{2066}report.pdf\u{2069}")
+        #expect(model.layoutDirection == .rightToLeft)
+        #expect(model.effectiveLayoutDirection(for: "Verification words") == .leftToRight)
+        #expect(model.effectiveLayoutDirection(for: "كلمات التحقق") == .rightToLeft)
+
+        // L-16: displaySafeFilename fails closed when FFI sanitizeFilename returns nil.
+        mock.forceNilSanitizeFilename = true
+        #expect(model.displaySafeFilename("invoice\u{202E}fdp.app") == "[invalid name]")
+        mock.forceNilSanitizeFilename = false
+
+        // L-12 & L-16: acceptPendingOffer fails closed on nil validateDestination and redacts raw local path.
+        model.receiveInputCode = "7-harbor-rocket"
+        model.startReceiveConnection()
+        model.applySessionEvent(
+            .offerReady(
+                files: 1,
+                dirs: 0,
+                totalBytes: 128,
+                formattedSize: "128 B",
+                isText: false,
+                headline: "Incoming files",
+                summaryLine: "1 file · 128 B",
+                topLevelNames: ["report.pdf"],
+                remainingNames: 0,
+                moreNamesLine: nil,
+                hasHiddenControls: false,
+                verificationWords: ["able", "acid", "aged", "also"],
+                joinedWordsLtr: "\u{2066}able · acid · aged · also\u{2069}"
+            )
+        )
+        mock.forceNilDestinationValidation = true
+        model.acceptPendingOffer()
+        #expect(mock.acceptedHandles.isEmpty)
+        if case .failed(_, _, let detail) = model.phase {
+            #expect(!detail.contains(model.destinationFolder.path))
+        } else {
+            Issue.record("Expected .failed phase when validateDestination returns nil")
+        }
+        mock.forceNilDestinationValidation = false
+
+        // L-14: oversized external shared text triggers localized banner before FFI allocation.
+        model.resetCompletedOrFailed()
+        let huge = String(repeating: "x", count: MacAppModel.maxTextBytes + 1)
+        model.handleExternalSharedText(huge)
+        #expect(model.textPayload.isEmpty)
+        #expect(model.transientBanner != nil)
+    }
+
+    @Test("Handoff temp sweeper, safe *at unlink, App Group gating, and notification auth queue (L-13, L-18, L-19)")
+    @MainActor
+    func handoffSweeperSafeUnlinkAppGroupGatingAndNotificationQueue() async throws {
+        // L-19: Unentitled test process must not blindly probe App Group containerURL.
+        #expect(FinderShareHandoffWriter.validatedAppGroupContainerURL() == nil)
+
+        // L-13: sweepExpiredTempFiles removes stale .handoff-*.tmp / .handoff-claimed-*.tmp only.
+        let fm = FileManager.default
+        let tempDir = fm.temporaryDirectory
+            .resolvingSymlinksInPath()
+            .appendingPathComponent("totaldrop-sweep-test-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempDir) }
+
+        let staleTmp = tempDir.appendingPathComponent(".handoff-old.tmp", isDirectory: false)
+        let staleClaimed = tempDir.appendingPathComponent(".handoff-claimed-old.tmp", isDirectory: false)
+        let freshTmp = tempDir.appendingPathComponent(".handoff-fresh.tmp", isDirectory: false)
+        let keepFile = tempDir.appendingPathComponent("keep.txt", isDirectory: false)
+        try Data("a".utf8).write(to: staleTmp)
+        try Data("b".utf8).write(to: staleClaimed)
+        try Data("c".utf8).write(to: freshTmp)
+        try Data("d".utf8).write(to: keepFile)
+
+        let oldDate = Date(timeIntervalSinceNow: -600)
+        try fm.setAttributes([.modificationDate: oldDate], ofItemAtPath: staleTmp.path)
+        try fm.setAttributes([.modificationDate: oldDate], ofItemAtPath: staleClaimed.path)
+        try fm.setAttributes([.modificationDate: oldDate], ofItemAtPath: keepFile.path)
+
+        let removed = FinderShareHandoffWriter.sweepExpiredTempFiles(in: tempDir, maxAgeSeconds: 300)
+        #expect(removed == 2)
+        #expect(!fm.fileExists(atPath: staleTmp.path))
+        #expect(!fm.fileExists(atPath: staleClaimed.path))
+        #expect(fm.fileExists(atPath: freshTmp.path))
+        #expect(fm.fileExists(atPath: keepFile.path))
+
+        // L-13: unlinkHandoffFileSafely removes target file without following directory symlinks.
+        FinderShareHandoffWriter.unlinkHandoffFileSafely(at: freshTmp)
+        #expect(!fm.fileExists(atPath: freshTmp.path))
+
+        // L-18: MacNotificationService queues notifications arriving while first permission prompt is pending.
+        let bridge = MockSessionBridge()
+        var pendingCompletion: (@Sendable (Bool) -> Void)?
+        var delivered: [String] = []
+        let service = MacNotificationService(
+            bridge: bridge,
+            requestAuthorization: { completion in
+                pendingCompletion = completion
+            },
+            deliver: { plan in
+                delivered.append(plan.body)
+            }
+        )
+        _ = service.notifyIfAppropriate(
+            eventKind: "offer_ready",
+            isSender: false,
+            isText: false,
+            summary: "first.pdf",
+            appIsActive: false,
+            preferredLanguages: ["en-US"],
+            numericLocale: "en_US"
+        )
+        _ = service.notifyIfAppropriate(
+            eventKind: "done",
+            isSender: false,
+            isText: false,
+            summary: "Saved to TotalDrop",
+            appIsActive: false,
+            preferredLanguages: ["en-US"],
+            numericLocale: "en_US"
+        )
+        #expect(delivered.isEmpty)
+        pendingCompletion?(true)
+        for _ in 0..<100 where delivered.count < 2 {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(delivered.count == 2)
     }
 }
