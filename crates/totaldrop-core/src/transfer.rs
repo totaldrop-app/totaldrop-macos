@@ -1303,15 +1303,29 @@ fn free_name(dir: &Path, name: &str, taken: &HashSet<String>) -> Result<String> 
 /// temporary name is removed. Filesystems without hard links fall back to a
 /// checked rename.
 fn place_no_clobber(tmp: &Path, dir: &Path, name: &str) -> Result<PathBuf> {
+    place_no_clobber_with(tmp, dir, name, |p| std::fs::remove_file(p))
+}
+
+fn place_no_clobber_with<F>(
+    tmp: &Path,
+    dir: &Path,
+    name: &str,
+    mut remove_tmp: F,
+) -> Result<PathBuf>
+where
+    F: FnMut(&Path) -> std::io::Result<()>,
+{
     let mut taken = HashSet::new();
     for _ in 0..10_000 {
         let candidate = dir.join(free_name(dir, name, &taken)?);
         match std::fs::hard_link(tmp, &candidate) {
             Ok(()) => {
-                if let Err(err) = std::fs::remove_file(tmp)
+                // Never unlink `candidate` by pathname on a `remove_file(tmp)` failure:
+                // another writer may have replaced `candidate` after `hard_link`, and
+                // returning `Err` lets `PartFile` retry cleanup of `tmp` only.
+                if let Err(err) = remove_tmp(tmp)
                     && err.kind() != std::io::ErrorKind::NotFound
                 {
-                    let _ = std::fs::remove_file(&candidate);
                     return Err(err.into());
                 }
                 return Ok(candidate);
@@ -2537,6 +2551,70 @@ mod tests {
         assert_eq!(std::fs::read(dir.join("a.txt")).unwrap(), b"old");
         assert_eq!(std::fs::read(&placed).unwrap(), b"new");
         assert!(!dir.join(".tmp1").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn place_no_clobber_treats_not_found_on_tmp_removal_as_success() {
+        let mut tag = [0u8; 6];
+        getrandom::fill(&mut tag).unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "td-place-nf-{}",
+            tag.iter().map(|b| format!("{b:02x}")).collect::<String>()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let tmp = dir.join(".tmp1");
+        std::fs::write(&tmp, b"payload").unwrap();
+
+        let placed = place_no_clobber_with(&tmp, &dir, "a.txt", |p| {
+            std::fs::remove_file(p).unwrap();
+            Err(std::io::Error::from(std::io::ErrorKind::NotFound))
+        })
+        .unwrap();
+        assert_eq!(placed, dir.join("a.txt"));
+        assert_eq!(std::fs::read(&placed).unwrap(), b"payload");
+        assert!(!tmp.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn place_no_clobber_preserves_candidate_and_replacement_on_tmp_removal_error() {
+        let mut tag = [0u8; 6];
+        getrandom::fill(&mut tag).unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "td-place-err-{}",
+            tag.iter().map(|b| format!("{b:02x}")).collect::<String>()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Case 1: unreplaced published candidate remains intact on tmp removal failure.
+        let tmp1 = dir.join(".tmp1");
+        std::fs::write(&tmp1, b"verified-bytes").unwrap();
+        let err = place_no_clobber_with(&tmp1, &dir, "a.txt", |_| {
+            Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+        })
+        .unwrap_err();
+        assert!(
+            matches!(err, Error::Io(ref e) if e.kind() == std::io::ErrorKind::PermissionDenied)
+        );
+        assert_eq!(std::fs::read(dir.join("a.txt")).unwrap(), b"verified-bytes");
+        assert!(tmp1.exists());
+
+        // Case 2: if another writer replaces the candidate before tmp removal fails,
+        // cleanup MUST NOT unlink the unrelated replacement file.
+        let tmp2 = dir.join(".tmp2");
+        let target = dir.join("b.txt");
+        std::fs::write(&tmp2, b"incoming").unwrap();
+        let err2 = place_no_clobber_with(&tmp2, &dir, "b.txt", |_| {
+            std::fs::remove_file(&target).unwrap();
+            std::fs::write(&target, b"unrelated-writer-data").unwrap();
+            Err(std::io::Error::from(std::io::ErrorKind::IsADirectory))
+        })
+        .unwrap_err();
+        assert!(matches!(err2, Error::Io(ref e) if e.kind() == std::io::ErrorKind::IsADirectory));
+        assert_eq!(std::fs::read(&target).unwrap(), b"unrelated-writer-data");
+        assert_eq!(std::fs::read(&tmp2).unwrap(), b"incoming");
+
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
