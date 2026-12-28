@@ -10,7 +10,7 @@ use std::io::Read;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -186,27 +186,159 @@ impl Drop for CreatedDirs {
     }
 }
 
-/// Ensures aborted receive stream tasks finish (dropping their `PartFile`
-/// guards before `CreatedDirs` runs) and stay tracked on [`Stop`] when the
-/// outer receive future is cancelled.
+/// Tracks in-flight blocking placement tasks (`pre_publish` + `place_no_clobber`)
+/// so abort cleanup and [`Stop::wait_cleanup`] never complete while a blocking
+/// placement worker is still touching `.part` files or created directories.
+struct PlacementGate {
+    gate_lock: std::sync::Mutex<()>,
+    halted: AtomicBool,
+    active: AtomicUsize,
+    idle_notify: tokio::sync::Notify,
+    abandoned: Arc<AtomicBool>,
+    pre_publish: Option<PrePublishHook>,
+}
+
+struct PlacementGuard(Arc<PlacementGate>);
+
+impl Drop for PlacementGuard {
+    fn drop(&mut self) {
+        if self.0.active.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.0.idle_notify.notify_waiters();
+        }
+    }
+}
+
+impl PlacementGate {
+    fn new(abandoned: Arc<AtomicBool>, pre_publish: Option<PrePublishHook>) -> Self {
+        Self {
+            gate_lock: std::sync::Mutex::new(()),
+            halted: AtomicBool::new(false),
+            active: AtomicUsize::new(0),
+            idle_notify: tokio::sync::Notify::new(),
+            abandoned,
+            pre_publish,
+        }
+    }
+
+    /// Prevents new blocking placements from starting and reports whether any
+    /// blocking placement worker is still active.
+    fn halt(&self) -> bool {
+        let _lock = self
+            .gate_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.halted.store(true, Ordering::SeqCst);
+        self.abandoned.store(true, Ordering::SeqCst);
+        self.active.load(Ordering::SeqCst) > 0
+    }
+
+    fn is_halted_or_stopped(&self, stop: &Stop) -> bool {
+        self.halted.load(Ordering::SeqCst)
+            || stop.is_stopped()
+            || self.abandoned.load(Ordering::SeqCst)
+    }
+
+    /// Cancel-safe wait until every started blocking placement worker exits.
+    async fn wait_idle(&self) {
+        loop {
+            let notified = self.idle_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.active.load(Ordering::SeqCst) == 0 {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    /// Runs `pre_publish` (if configured) and `place_no_clobber` on a blocking
+    /// thread while holding both a `PlacementGuard` and a `Stop` cleanup guard
+    /// until `part` is dropped (and unlinked on failure or stop).
+    async fn place_part(
+        self: &Arc<Self>,
+        stop: &Stop,
+        part: PartFile,
+        parent: PathBuf,
+        name: String,
+    ) -> Result<PathBuf> {
+        if self.is_halted_or_stopped(stop) {
+            return Err(Error::Stopped);
+        }
+        let rx = {
+            let _lock = self
+                .gate_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if self.is_halted_or_stopped(stop) {
+                return Err(Error::Stopped);
+            }
+            self.active.fetch_add(1, Ordering::SeqCst);
+            let active_guard = PlacementGuard(Arc::clone(self));
+            let stop_cleanup = stop.begin_cleanup();
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let gate = Arc::clone(self);
+            let stop_check = stop.clone();
+            tokio::task::spawn_blocking(move || {
+                // Reverse drop order guarantees `tx`, then `part` (unlink `.part`
+                // on failure/stop/unwind), then `_active_guard`, then `_stop_cleanup`.
+                let _stop_cleanup = stop_cleanup;
+                let _active_guard = active_guard;
+                let mut part = part;
+                let tx = tx;
+                let pre = if gate.is_halted_or_stopped(&stop_check) {
+                    Err(Error::Stopped)
+                } else if let Some(hook) = &gate.pre_publish {
+                    match hook(&part.path).map_err(Error::Io) {
+                        Ok(()) if !gate.is_halted_or_stopped(&stop_check) => Ok(()),
+                        Ok(()) => Err(Error::Stopped),
+                        Err(e) => Err(e),
+                    }
+                } else {
+                    Ok(())
+                };
+                let res = pre.and_then(|()| {
+                    if gate.is_halted_or_stopped(&stop_check) {
+                        return Err(Error::Stopped);
+                    }
+                    let actual = place_no_clobber(&part.path, &parent, &name)?;
+                    if !part.path.exists() {
+                        part.keep = true;
+                    }
+                    Ok(actual)
+                });
+                drop(part);
+                let _ = tx.send(res);
+            });
+            rx
+        };
+        rx.await
+            .map_err(|_| Error::Protocol("placement task failed"))?
+    }
+}
+
+/// Ensures aborted receive stream tasks and in-flight blocking placements finish
+/// (dropping `PartFile` guards before `CreatedDirs` runs) and stay tracked on
+/// [`Stop`] when the outer receive future is cancelled.
 struct ReceiveCleanupGuard {
     streams: Option<tokio::task::JoinSet<()>>,
     created: Option<CreatedDirs>,
-    abandoned: Arc<std::sync::atomic::AtomicBool>,
+    gate: Arc<PlacementGate>,
     stop: Stop,
 }
 
 impl Drop for ReceiveCleanupGuard {
     fn drop(&mut self) {
         if let Some(mut streams) = self.streams.take() {
-            self.abandoned.store(true, Ordering::SeqCst);
+            let gate_active = self.gate.halt();
             let created = self.created.take();
-            if !streams.is_empty()
+            if (!streams.is_empty() || gate_active)
                 && let Ok(rt) = tokio::runtime::Handle::try_current()
             {
+                let gate = Arc::clone(&self.gate);
                 streams.abort_all();
                 let handle = rt.spawn(async move {
                     streams.shutdown().await;
+                    gate.wait_idle().await;
                     drop(created);
                 });
                 self.stop.register_cleanup(handle);
@@ -1265,8 +1397,8 @@ async fn receive_stream(
     done: Arc<AtomicU64>,
     total: u64,
     progress: Progress,
-    abandoned: Arc<std::sync::atomic::AtomicBool>,
-    pre_publish: Option<PrePublishHook>,
+    gate: Arc<PlacementGate>,
+    stop: Stop,
 ) -> Result<(u64, Option<PathBuf>)> {
     let header = DataHeader::decode(&expect_frame(&mut stream, 1024).await?)?;
     if header.transfer_id != transfer_id || header.first_chunk != 0 {
@@ -1316,7 +1448,7 @@ async fn receive_stream(
         .open(&tmp_path)?;
     // From here on the partial file goes away unless it is placed, also
     // when this task is aborted.
-    let mut part = PartFile {
+    let part = PartFile {
         path: tmp_path.clone(),
         keep: false,
     };
@@ -1370,28 +1502,9 @@ async fn receive_stream(
                 .file_name()
                 .and_then(|n| n.to_str())
                 .ok_or(Error::Protocol("bad file name"))?;
-            let placed = {
-                let (parent, name, tmp) = (parent.clone(), name.to_owned(), tmp_path.clone());
-                // Placing cannot be aborted once it runs, so it checks first
-                // whether the receive was given up meanwhile and runs any
-                // pre-publish hook (such as macOS Gatekeeper quarantine) on
-                // the staged `.part` file before publishing it at the final path.
-                tokio::task::spawn_blocking(move || {
-                    if abandoned.load(Ordering::SeqCst) {
-                        return Err(Error::Stopped);
-                    }
-                    if let Some(hook) = pre_publish {
-                        hook(&tmp).map_err(Error::Io)?;
-                    }
-                    place_no_clobber(&tmp, &parent, &name)
-                })
-                .await
-                .map_err(|_| Error::Protocol("placement task failed"))?
-            };
-            // Placing moved or linked the file away; whatever is left at
-            // the temporary path is removed by the guard.
-            let actual_path = placed?;
-            part.keep = !tmp_path.exists();
+            let actual_path = gate
+                .place_part(&stop, part, parent.clone(), name.to_owned())
+                .await?;
             Ok((index, Some(actual_path)))
         }
         Ok(false) => {
@@ -1710,14 +1823,16 @@ pub async fn accept_with_hook(
         ..
     } = chan;
     let (_reader, mut ctl_rx) = control_reader(opener, recv);
-    let abandoned = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    // Every data stream task belongs to this call: returning for any reason
-    // (done, an error, a stop, or forced abort) stops remaining tasks and
-    // keeps stream/dir cleanup tracked on `stop` until partial files are gone.
+    let abandoned = Arc::new(AtomicBool::new(false));
+    let gate = Arc::new(PlacementGate::new(Arc::clone(&abandoned), pre_publish));
+    // Every data stream task and blocking placement belongs to this call:
+    // returning for any reason (done, an error, a stop, or forced abort) stops
+    // remaining tasks and keeps stream/placement/dir cleanup tracked on `stop`
+    // until partial files are gone.
     let mut cleanup = ReceiveCleanupGuard {
         streams: Some(tokio::task::JoinSet::new()),
         created: Some(created),
-        abandoned: Arc::clone(&abandoned),
+        gate: Arc::clone(&gate),
         stop: stop.clone(),
     };
 
@@ -1744,51 +1859,37 @@ pub async fn accept_with_hook(
                 .checked_add(INACTIVITY_TIMEOUT)
                 .unwrap_or(last_activity);
             tokio::select! {
-                () = tokio::time::sleep_until(deadline) => {
-                    if done_at_check.load(Ordering::Relaxed) == seen_bytes {
-                        return Err(Error::Connect(crate::error::msg::SENDER_STOPPED_SENDING.into()));
-                    }
-                }
-                stream = conn.accept_uni() => {
-                    let stream = stream?;
-                    let tx = result_tx.clone();
-                    let (targets, claimed, ck, done, progress, permits, abandoned, pre_publish) = (
-                        targets.clone(), claimed.clone(), offer.content_key.clone(),
-                        done.clone(), progress.clone(), permits.clone(), abandoned.clone(),
-                        pre_publish.clone(),
-                    );
+                biased;
+                () = stop.stopped() => {
+                    // Cancel and close first: dropping a stream that is still
+                    // reading tells the sender to stop sending, which would
+                    // reach it before the cancel.
+                    gate.halt();
+                    let e = tell_stopped(conn, &mut sealer, &mut send, transfer_id).await;
                     if let Some(streams) = cleanup.streams.as_mut() {
-                        // The permit is waited for inside the task, so this loop
-                        // keeps hearing stops, cancels and the inactivity timer.
-                        streams.spawn(async move {
-                            let r = match permits.acquire_owned().await {
-                                Ok(_permit) => {
-                                    receive_stream(
-                                        stream,
-                                        targets,
-                                        claimed,
-                                        ck,
-                                        transfer_id,
-                                        done,
-                                        total,
-                                        progress,
-                                        abandoned,
-                                        pre_publish,
-                                    )
-                                    .await
-                                }
-                                Err(_) => Err(Error::Protocol("semaphore closed")),
-                            };
-                            let _ = tx.send(r).await;
-                        });
-                        // Reap finished tasks so the set does not grow.
-                        while streams.try_join_next().is_some() {}
+                        streams.abort_all();
                     }
+                    return Err(e);
                 }
+                msg = ctl_rx.recv() => match msg {
+                    Some(Ok(Control::Cancel { reason, .. })) => return Err(Error::Cancelled(reason)),
+                    Some(Ok(_)) => return Err(Error::Protocol("unexpected control message")),
+                    Some(Err(e)) => return Err(e),
+                    None => return Err(control_ended(conn)),
+                },
                 Some(r) = result_rx.recv() => {
                     last_activity = tokio::time::Instant::now();
                     let (index, placed_path) = match r {
                         Ok(v) => v,
+                        Err(e) if matches!(e, Error::Stopped) || stop.is_stopped() => {
+                            gate.halt();
+                            let stop_err =
+                                tell_stopped(conn, &mut sealer, &mut send, transfer_id).await;
+                            if let Some(streams) = cleanup.streams.as_mut() {
+                                streams.abort_all();
+                            }
+                            return Err(stop_err);
+                        }
                         // A stream can break because the sender stopped; its
                         // cancel may still be on the way on the control stream.
                         Err(e) => return Err(cancel_or(e, &mut ctl_rx).await),
@@ -1808,12 +1909,47 @@ pub async fn accept_with_hook(
                         &Control::EntryDone { transfer_id, index, ok }).await?;
                     pending = pending.saturating_sub(1);
                 }
-                msg = ctl_rx.recv() => match msg {
-                    Some(Ok(Control::Cancel { reason, .. })) => return Err(Error::Cancelled(reason)),
-                    Some(Ok(_)) => return Err(Error::Protocol("unexpected control message")),
-                    Some(Err(e)) => return Err(e),
-                    None => return Err(control_ended(conn)),
-                },
+                () = tokio::time::sleep_until(deadline) => {
+                    if done_at_check.load(Ordering::Relaxed) == seen_bytes {
+                        return Err(Error::Connect(crate::error::msg::SENDER_STOPPED_SENDING.into()));
+                    }
+                }
+                stream = conn.accept_uni() => {
+                    let stream = stream?;
+                    let tx = result_tx.clone();
+                    let (targets, claimed, ck, done, progress, permits, gate, stop) = (
+                        targets.clone(), claimed.clone(), offer.content_key.clone(),
+                        done.clone(), progress.clone(), permits.clone(),
+                        Arc::clone(&gate), stop.clone(),
+                    );
+                    if let Some(streams) = cleanup.streams.as_mut() {
+                        // The permit is waited for inside the task, so this loop
+                        // keeps hearing stops, cancels and the inactivity timer.
+                        streams.spawn(async move {
+                            let r = match permits.acquire_owned().await {
+                                Ok(_permit) => {
+                                    receive_stream(
+                                        stream,
+                                        targets,
+                                        claimed,
+                                        ck,
+                                        transfer_id,
+                                        done,
+                                        total,
+                                        progress,
+                                        gate,
+                                        stop,
+                                    )
+                                    .await
+                                }
+                                Err(_) => Err(Error::Protocol("semaphore closed")),
+                            };
+                            let _ = tx.send(r).await;
+                        });
+                        // Reap finished tasks so the set does not grow.
+                        while streams.try_join_next().is_some() {}
+                    }
+                }
                 _ = report_tick.tick(), if offer.reports => {
                     let bytes = done_at_check.load(Ordering::Relaxed);
                     if bytes != told {
@@ -1822,29 +1958,20 @@ pub async fn accept_with_hook(
                         told = bytes;
                     }
                 }
-                () = stop.stopped() => {
-                    // Cancel and close first: dropping a stream that is still
-                    // reading tells the sender to stop sending, which would
-                    // reach it before the cancel.
-                    let e = tell_stopped(conn, &mut sealer, &mut send, transfer_id).await;
-                    abandoned.store(true, Ordering::SeqCst);
-                    if let Some(streams) = cleanup.streams.as_mut() {
-                        streams.abort_all();
-                    }
-                    return Err(e);
-                }
             }
         }
         Ok(())
     }
     .await;
     if let Err(e) = outcome {
-        // No file is placed from now on; let every stream task end and drop
-        // its partial file before the folders this transfer created go.
-        abandoned.store(true, Ordering::SeqCst);
+        // No file is placed from now on; let every stream task and in-flight
+        // blocking placement end and drop its partial file before the folders
+        // this transfer created go.
+        gate.halt();
         if let Some(streams) = cleanup.streams.as_mut() {
             streams.shutdown().await;
         }
+        gate.wait_idle().await;
         let _ = cleanup.streams.take();
         return Err(e);
     }
@@ -3074,7 +3201,7 @@ mod tests {
                     dirs: vec![parent_dir],
                     keep: false,
                 }),
-                abandoned: parent_abandoned,
+                gate: Arc::new(PlacementGate::new(parent_abandoned, None)),
                 stop: parent_stop,
             };
             std::future::pending::<()>().await;
@@ -3093,6 +3220,228 @@ mod tests {
         assert!(
             !dir.exists(),
             "created directory must be removed after partial file cleanup"
+        );
+    }
+
+    #[tokio::test]
+    async fn aborted_accept_waits_for_pre_publish_in_stop_wait_cleanup() {
+        struct RemoveDirOnDrop(PathBuf);
+        impl Drop for RemoveDirOnDrop {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let (sender, receiver) =
+            crate::transport::testing::over_slow_relay(Duration::from_millis(1)).await;
+        let (schan, mut rchan, skeys, scert) = secure_pair(&sender, &receiver).await;
+        let dest = std::env::temp_dir().join(format!("td-gate-abort-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dest);
+        std::fs::create_dir_all(&dest).unwrap();
+        let _dest_guard = RemoveDirOnDrop(dest.clone());
+
+        let payload = b"teardown-barrier";
+        let entries = vec![bytes_entry(
+            &["folder", "file.bin"],
+            payload,
+            *blake3::hash(payload).as_bytes(),
+        )];
+        let send = {
+            let sender = sender.clone();
+            tokio::spawn(async move {
+                send_files(
+                    &sender,
+                    schan,
+                    &skeys,
+                    entries,
+                    false,
+                    Arc::new(|_, _| {}),
+                    &Stop::new(),
+                )
+                .await
+            })
+        };
+
+        let offer = receive_offer(&mut rchan, &scert).await.unwrap();
+        let stop = Stop::new();
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let entered_hook = Arc::clone(&entered);
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = std::sync::Mutex::new(Some(release_rx));
+        let hook: PrePublishHook = Arc::new(move |p: &Path| {
+            // Pause only on the staged `.part` file, never on directory setup
+            // (matching the non-canonicalized paths passed by check_destination on macOS).
+            let is_part = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with(".totaldrop-") && n.ends_with(".part"));
+            if is_part {
+                entered_hook.notify_one();
+                if let Some(rx) = release_rx.lock().unwrap().take() {
+                    let _ = rx.recv();
+                }
+            }
+            Ok(())
+        });
+
+        let recv_task = tokio::spawn({
+            let receiver = receiver.clone();
+            let dest = dest.clone();
+            let stop = stop.clone();
+            async move {
+                accept_with_hook(
+                    &receiver,
+                    rchan,
+                    offer,
+                    &dest,
+                    Arc::new(|_, _| {}),
+                    &stop,
+                    Some(hook),
+                )
+                .await
+            }
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .unwrap();
+        recv_task.abort();
+        let join_err = recv_task.await.unwrap_err();
+        assert!(join_err.is_cancelled());
+
+        let mut waiter = tokio::spawn({
+            let stop = stop.clone();
+            async move { stop.wait_cleanup().await }
+        });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(80), &mut waiter)
+                .await
+                .is_err(),
+            "wait_cleanup returned while pre_publish blocking task was still active"
+        );
+        let _ = release_tx.send(());
+        tokio::time::timeout(Duration::from_secs(5), waiter)
+            .await
+            .unwrap()
+            .unwrap();
+        send.abort();
+        let _ = send.await;
+        assert_eq!(
+            std::fs::read_dir(&dest).unwrap().count(),
+            0,
+            "destination must have no leftover .part files or empty created dirs"
+        );
+    }
+
+    #[tokio::test]
+    async fn stopped_then_aborted_accept_waits_for_pre_publish_in_stop_wait_cleanup() {
+        struct RemoveDirOnDrop(PathBuf);
+        impl Drop for RemoveDirOnDrop {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let (sender, receiver) =
+            crate::transport::testing::over_slow_relay(Duration::from_millis(1)).await;
+        let (schan, mut rchan, skeys, scert) = secure_pair(&sender, &receiver).await;
+        let dest = std::env::temp_dir().join(format!("td-gate-stop-abort-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dest);
+        std::fs::create_dir_all(&dest).unwrap();
+        let _dest_guard = RemoveDirOnDrop(dest.clone());
+
+        let payload = b"stop-then-abort-barrier";
+        let entries = vec![bytes_entry(
+            &["folder", "file.bin"],
+            payload,
+            *blake3::hash(payload).as_bytes(),
+        )];
+        let send = {
+            let sender = sender.clone();
+            tokio::spawn(async move {
+                send_files(
+                    &sender,
+                    schan,
+                    &skeys,
+                    entries,
+                    false,
+                    Arc::new(|_, _| {}),
+                    &Stop::new(),
+                )
+                .await
+            })
+        };
+
+        let offer = receive_offer(&mut rchan, &scert).await.unwrap();
+        let stop = Stop::new();
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let entered_hook = Arc::clone(&entered);
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = std::sync::Mutex::new(Some(release_rx));
+        let hook: PrePublishHook = Arc::new(move |p: &Path| {
+            let is_part = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with(".totaldrop-") && n.ends_with(".part"));
+            if is_part {
+                entered_hook.notify_one();
+                if let Some(rx) = release_rx.lock().unwrap().take() {
+                    let _ = rx.recv();
+                }
+            }
+            Ok(())
+        });
+
+        let mut recv_task = tokio::spawn({
+            let receiver = receiver.clone();
+            let dest = dest.clone();
+            let stop = stop.clone();
+            async move {
+                accept_with_hook(
+                    &receiver,
+                    rchan,
+                    offer,
+                    &dest,
+                    Arc::new(|_, _| {}),
+                    &stop,
+                    Some(hook),
+                )
+                .await
+            }
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .unwrap();
+        stop.stop();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(80), &mut recv_task)
+                .await
+                .is_err(),
+            "accept returned while pre_publish blocking task was still active"
+        );
+        recv_task.abort();
+        let _ = recv_task.await;
+
+        let mut waiter = tokio::spawn({
+            let stop = stop.clone();
+            async move { stop.wait_cleanup().await }
+        });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(80), &mut waiter)
+                .await
+                .is_err(),
+            "wait_cleanup returned while pre_publish blocking task was still active"
+        );
+        let _ = release_tx.send(());
+        tokio::time::timeout(Duration::from_secs(5), waiter)
+            .await
+            .unwrap()
+            .unwrap();
+        send.abort();
+        let _ = send.await;
+        assert_eq!(
+            std::fs::read_dir(&dest).unwrap().count(),
+            0,
+            "destination must have no leftover .part files or empty created dirs"
         );
     }
 

@@ -118,52 +118,120 @@ public enum MacTransferPhase: Equatable, Sendable {
 }
 
 /// Retains macOS security-scoped file access obtained from `.fileImporter` across
-/// Rust validation and transfer execution, releasing bookmarks on removal or deinit.
-final class SecurityScopeTracker: @unchecked Sendable {
+/// Rust validation and transfer execution, keeping active session paths pinned
+/// until `pollDestroySession` confirms teardown (`== 1`) so late reads never race release.
+public final class SecurityScopeTracker: @unchecked Sendable {
     private let lock = NSLock()
+    private let startAccess: @Sendable (URL) -> Bool
+    private let stopAccess: @Sendable (URL) -> Void
     private var activeByPath: [String: URL] = [:]
+    private var desiredPaths: Set<String> = []
+    private var pinnedBySession: [UInt64: Set<String>] = [:]
+
+    init(
+        startAccess: @escaping @Sendable (URL) -> Bool = { $0.startAccessingSecurityScopedResource() },
+        stopAccess: @escaping @Sendable (URL) -> Void = { $0.stopAccessingSecurityScopedResource() }
+    ) {
+        self.startAccess = startAccess
+        self.stopAccess = stopAccess
+    }
 
     func acquire(_ url: URL) {
         let key = url.standardizedFileURL.path
-        lock.withLock {
+        let shouldStart: Bool = lock.withLock {
+            desiredPaths.insert(key)
+            return activeByPath[key] == nil
+        }
+        guard shouldStart, startAccess(url) else { return }
+        let shouldImmediatelyStop: Bool = lock.withLock {
             if activeByPath[key] != nil {
-                return
+                return true
             }
-            if url.startAccessingSecurityScopedResource() {
+            if desiredPaths.contains(key) || pinnedBySession.values.contains(where: { $0.contains(key) }) {
                 activeByPath[key] = url
+                return false
             }
+            return true
+        }
+        if shouldImmediatelyStop {
+            stopAccess(url)
+        }
+    }
+
+    func pin(session handle: UInt64, paths: Set<String>) {
+        guard handle != 0, !paths.isEmpty else { return }
+        lock.withLock {
+            let held = paths.filter { activeByPath[$0] != nil }
+            if !held.isEmpty {
+                pinnedBySession[handle] = held
+            }
+        }
+    }
+
+    func isPinned(session handle: UInt64) -> Bool {
+        lock.withLock {
+            pinnedBySession[handle] != nil
+        }
+    }
+
+    func unpin(session handle: UInt64) {
+        let toRelease: [URL] = lock.withLock {
+            guard pinnedBySession.removeValue(forKey: handle) != nil else {
+                return []
+            }
+            return collectReleasableLocked()
+        }
+        for url in toRelease {
+            stopAccess(url)
         }
     }
 
     func retainOnly(paths: Set<String>) {
         let toRelease: [URL] = lock.withLock {
-            var removed: [URL] = []
-            for (key, url) in activeByPath where !paths.contains(key) {
-                removed.append(url)
-            }
-            for url in removed {
-                activeByPath.removeValue(forKey: url.standardizedFileURL.path)
-            }
-            return removed
+            desiredPaths = paths
+            return collectReleasableLocked()
         }
         for url in toRelease {
-            url.stopAccessingSecurityScopedResource()
+            stopAccess(url)
         }
     }
 
     func releaseAll() {
-        let all: [URL] = lock.withLock {
-            let values = Array(activeByPath.values)
-            activeByPath.removeAll()
-            return values
+        let toRelease: [URL] = lock.withLock {
+            desiredPaths.removeAll()
+            return collectReleasableLocked()
         }
-        for url in all {
-            url.stopAccessingSecurityScopedResource()
+        for url in toRelease {
+            stopAccess(url)
         }
     }
 
+    private func collectReleasableLocked() -> [URL] {
+        var stillNeeded = desiredPaths
+        for pinned in pinnedBySession.values {
+            stillNeeded.formUnion(pinned)
+        }
+        var removed: [(key: String, url: URL)] = []
+        for (key, url) in activeByPath where !stillNeeded.contains(key) {
+            removed.append((key: key, url: url))
+        }
+        for item in removed {
+            activeByPath.removeValue(forKey: item.key)
+        }
+        return removed.map(\.url)
+    }
+
     deinit {
-        releaseAll()
+        let all: [URL] = lock.withLock {
+            let values = Array(activeByPath.values)
+            activeByPath.removeAll()
+            desiredPaths.removeAll()
+            pinnedBySession.removeAll()
+            return values
+        }
+        for url in all {
+            stopAccess(url)
+        }
     }
 }
 
@@ -273,10 +341,10 @@ public final class MacAppModel {
     private let stopNoticeGraceDuration: Duration
     private let announceBanner: @MainActor (String) -> Void
     private let sleepAssertion = MacSleepAssertion()
-    private let securityScopes = SecurityScopeTracker()
+    private let securityScopes: SecurityScopeTracker
     private var activeSessionHandle: UInt64?
     private var pollingTask: Task<Void, Never>?
-    private var pendingTeardownTasks: [Task<Void, Never>] = []
+    private var pendingTeardownTasks: [UUID: Task<Void, Never>] = [:]
     private var activeVerificationWords: [String] = []
     private var activeOfferIsText: Bool = false
     private var activeSessionIsSender: Bool = false
@@ -297,7 +365,8 @@ public final class MacAppModel {
         numericLocale: String? = Locale.current.identifier,
         stopNoticeGraceDuration: Duration = .seconds(2),
         launchAtLoginController: any MacLaunchAtLoginControlling = LiveMacLaunchAtLoginController(),
-        announceBanner: (@MainActor (String) -> Void)? = nil
+        announceBanner: (@MainActor (String) -> Void)? = nil,
+        securityScopes: SecurityScopeTracker? = nil
     ) {
         self.bridge = bridge
         self.settingsStore = settingsStore
@@ -310,6 +379,7 @@ public final class MacAppModel {
         self.systemPreferredLanguages = baseLanguages
         self.numericLocale = numericLocale
         self.stopNoticeGraceDuration = stopNoticeGraceDuration
+        self.securityScopes = securityScopes ?? SecurityScopeTracker()
         self.announceBanner = announceBanner ?? { message in
             if NSApp != nil {
                 AccessibilityNotification.Announcement(message).post()
@@ -999,6 +1069,7 @@ public final class MacAppModel {
         }
 
         let handle: UInt64
+        var pinnedPaths: Set<String> = []
         if sendTextMode {
             refreshSendTextCheck()
             guard !textPayload.isEmpty else { return }
@@ -1026,6 +1097,7 @@ public final class MacAppModel {
         } else {
             guard !selectedFiles.isEmpty else { return }
             let paths = selectedFiles.map(\.path)
+            pinnedPaths = Set(selectedFiles.map { $0.standardizedFileURL.path })
             handle = bridge.startSendFiles(
                 paths: paths,
                 config: config,
@@ -1040,6 +1112,9 @@ public final class MacAppModel {
                 technicalDetail: "FFI rejected send session start parameters."
             )
             return
+        }
+        if !pinnedPaths.isEmpty {
+            securityScopes.pin(session: handle, paths: pinnedPaths)
         }
         transientBanner = nil
         activeVerificationWords = []
@@ -1154,8 +1229,9 @@ public final class MacAppModel {
         if let handle {
             _ = bridge.stopSession(handle: handle)
             let bridgeRef = bridge
+            let securityScopesRef = securityScopes
             let grace = stopNoticeGraceDuration
-            let teardown = Task { @MainActor in
+            enqueueTeardown {
                 let deadline = ContinuousClock.now + grace
                 var sawTerminal = false
                 while ContinuousClock.now < deadline {
@@ -1175,23 +1251,60 @@ public final class MacAppModel {
                     try? await Task.sleep(for: .milliseconds(25))
                 }
                 _ = bridgeRef.destroySession(handle: handle)
-                let cleanupDeadline = ContinuousClock.now + grace
-                let forcedGrace = max(grace, .seconds(2))
-                var forced = !sawTerminal
-                var forcedDeadline: ContinuousClock.Instant? = forced ? (ContinuousClock.now + forcedGrace) : nil
-                while bridgeRef.pollDestroySession(handle: handle, forceAbort: forced) == 0 {
-                    if !forced && ContinuousClock.now >= cleanupDeadline {
-                        forced = true
-                        forcedDeadline = ContinuousClock.now + forcedGrace
-                        continue
-                    }
-                    if let forcedDeadline, ContinuousClock.now >= forcedDeadline {
-                        break
-                    }
-                    try? await Task.sleep(for: .milliseconds(15))
-                }
+                await Self.awaitDestroyAck(
+                    bridge: bridgeRef,
+                    handle: handle,
+                    securityScopes: securityScopesRef,
+                    grace: grace,
+                    initiallyForced: !sawTerminal
+                )
             }
-            pendingTeardownTasks.append(teardown)
+        }
+    }
+
+    private func enqueueTeardown(_ operation: @escaping @MainActor () async -> Void) {
+        let taskID = UUID()
+        let task = Task { @MainActor [weak self] in
+            await operation()
+            self?.pendingTeardownTasks.removeValue(forKey: taskID)
+        }
+        pendingTeardownTasks[taskID] = task
+    }
+
+    @MainActor
+    private static func awaitDestroyAck(
+        bridge: any MacBridgeProtocol,
+        handle: UInt64,
+        securityScopes: SecurityScopeTracker,
+        grace: Duration,
+        initiallyForced: Bool
+    ) async {
+        let cleanupDeadline = ContinuousClock.now + grace
+        let forcedGrace = max(grace, .seconds(2))
+        var forced = initiallyForced
+        var forcedDeadline: ContinuousClock.Instant? = forced ? (ContinuousClock.now + forcedGrace) : nil
+        var destroyRC: Int32 = 0
+        while true {
+            destroyRC = bridge.pollDestroySession(handle: handle, forceAbort: forced)
+            if destroyRC != 0 {
+                break
+            }
+            if !forced && ContinuousClock.now >= cleanupDeadline {
+                forced = true
+                forcedDeadline = ContinuousClock.now + forcedGrace
+                continue
+            }
+            if let forcedDeadline, ContinuousClock.now >= forcedDeadline {
+                break
+            }
+            do {
+                try await Task.sleep(for: .milliseconds(15))
+            } catch {
+                break
+            }
+        }
+        if destroyRC == 1 {
+            securityScopes.unpin(session: handle)
         }
     }
 
@@ -1202,7 +1315,7 @@ public final class MacAppModel {
 
     /// Awaits all in-flight bounded stop-notice teardown tasks (used on graceful quit and tests).
     public func awaitPendingTeardowns() async {
-        let tasks = pendingTeardownTasks
+        let tasks = Array(pendingTeardownTasks.values)
         pendingTeardownTasks.removeAll()
         for task in tasks {
             await task.value
@@ -1502,6 +1615,20 @@ public final class MacAppModel {
         if let handle = activeSessionHandle {
             _ = bridge.destroySession(handle: handle)
             activeSessionHandle = nil
+            if securityScopes.isPinned(session: handle) {
+                let bridgeRef = bridge
+                let securityScopesRef = securityScopes
+                let grace = stopNoticeGraceDuration
+                enqueueTeardown {
+                    await Self.awaitDestroyAck(
+                        bridge: bridgeRef,
+                        handle: handle,
+                        securityScopes: securityScopesRef,
+                        grace: grace,
+                        initiallyForced: false
+                    )
+                }
+            }
         }
         phase = terminalPhase
         syncSleepAssertion()
