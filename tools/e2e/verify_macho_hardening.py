@@ -40,10 +40,25 @@ MH_PIE = 0x00200000
 
 LC_LOAD_DYLIB = 0x0C
 LC_LOAD_WEAK_DYLIB = 0x80000018
+LC_RPATH = 0x8000001C
+LC_CODE_SIGNATURE = 0x1D
 LC_REEXPORT_DYLIB = 0x8000001F
+LC_LAZY_LOAD_DYLIB = 0x20
 LC_LOAD_UPWARD_DYLIB = 0x80000023
+LC_DYLD_ENVIRONMENT = 0x27
 LC_BUILD_VERSION = 0x32
 PLATFORM_MACOS = 1
+CSMAGIC_EMBEDDED_SIGNATURE = b"\xfa\xde\x0c\xc0"
+
+DYLIB_LOAD_COMMANDS = frozenset(
+    {
+        LC_LOAD_DYLIB,
+        LC_LOAD_WEAK_DYLIB,
+        LC_REEXPORT_DYLIB,
+        LC_LAZY_LOAD_DYLIB,
+        LC_LOAD_UPWARD_DYLIB,
+    }
+)
 
 ALLOWED_DYLIB_PREFIXES = (
     "/System/Library/",
@@ -52,11 +67,37 @@ ALLOWED_DYLIB_PREFIXES = (
     "@executable_path/",
 )
 
+ALLOWED_EXACT_RPATHS = frozenset(
+    {
+        "@executable_path",
+        "@executable_path/../Frameworks",
+        "@loader_path",
+        "@loader_path/../Frameworks",
+        "/usr/lib/swift",
+    }
+)
+
+ALLOWED_RPATH_PREFIXES = (
+    "/System/Library/",
+    "/usr/lib/",
+)
+
 
 def is_allowed_dylib_path(dep: str) -> bool:
-    if ".." in dep.split("/"):
+    if not dep or ".." in dep.split("/"):
         return False
     return any(dep.startswith(prefix) for prefix in ALLOWED_DYLIB_PREFIXES)
+
+
+def is_allowed_rpath(rpath: str) -> bool:
+    if not rpath:
+        return False
+    norm = rpath.rstrip("/") if rpath != "/" else rpath
+    if norm in ALLOWED_EXACT_RPATHS:
+        return True
+    if ".." in norm.split("/"):
+        return False
+    return any(norm.startswith(prefix) for prefix in ALLOWED_RPATH_PREFIXES)
 
 
 @dataclass(frozen=True)
@@ -66,10 +107,21 @@ class SliceAudit:
     flags: int
     min_macos: tuple[int, int, int] | None
     dylibs: tuple[str, ...]
+    rpaths: tuple[str, ...]
+    has_code_signature: bool
 
 
 def decode_version(packed: int) -> tuple[int, int, int]:
     return ((packed >> 16) & 0xFFFF, (packed >> 8) & 0xFF, packed & 0xFF)
+
+
+def _read_lc_str(buf: bytes, cmd_pos: int, cmdsize: int, min_off: int, name_off: int, label: str) -> str:
+    if not (min_off <= name_off < cmdsize):
+        raise ValueError(f"invalid {label} offset {name_off} (cmdsize={cmdsize})")
+    raw_slice = buf[cmd_pos + name_off : cmd_pos + cmdsize]
+    nul = raw_slice.find(b"\x00")
+    name_bytes = raw_slice if nul < 0 else raw_slice[:nul]
+    return name_bytes.decode("utf-8", errors="replace")
 
 
 def parse_macho_slice(buf: bytes, offset: int, size: int) -> SliceAudit:
@@ -92,6 +144,8 @@ def parse_macho_slice(buf: bytes, offset: int, size: int) -> SliceAudit:
 
     min_macos: tuple[int, int, int] | None = None
     dylibs: list[str] = []
+    rpaths: list[str] = []
+    has_code_signature = False
 
     for _ in range(ncmds):
         if cmd_pos + 8 > cmd_end:
@@ -100,22 +154,42 @@ def parse_macho_slice(buf: bytes, offset: int, size: int) -> SliceAudit:
         if cmdsize < 8 or cmd_pos + cmdsize > cmd_end:
             raise ValueError(f"invalid Mach-O load command size {cmdsize}")
 
-        if cmd == LC_BUILD_VERSION and cmdsize >= 24:
+        if cmd == LC_BUILD_VERSION:
+            if cmdsize < 24:
+                raise ValueError(f"truncated LC_BUILD_VERSION command (cmdsize={cmdsize})")
             platform, minos, _sdk, _ntools = struct.unpack_from("<IIII", buf, cmd_pos + 8)
             if platform == PLATFORM_MACOS:
+                if min_macos is not None:
+                    raise ValueError("duplicate PLATFORM_MACOS LC_BUILD_VERSION load command")
                 min_macos = decode_version(minos)
-        elif (
-            cmd in (LC_LOAD_DYLIB, LC_LOAD_WEAK_DYLIB, LC_REEXPORT_DYLIB, LC_LOAD_UPWARD_DYLIB)
-            and cmdsize >= 24
-        ):
+        elif cmd in DYLIB_LOAD_COMMANDS:
+            if cmdsize < 24:
+                raise ValueError(f"truncated dylib load command 0x{cmd:x} (cmdsize={cmdsize})")
             (name_off,) = struct.unpack_from("<I", buf, cmd_pos + 8)
-            if 24 <= name_off < cmdsize:
-                raw_slice = buf[cmd_pos + name_off : cmd_pos + cmdsize]
-                nul = raw_slice.find(b"\x00")
-                name_bytes = raw_slice if nul < 0 else raw_slice[:nul]
-                dylibs.append(name_bytes.decode("utf-8", errors="replace"))
-            else:
-                raise ValueError(f"invalid dylib name offset {name_off} (cmdsize={cmdsize})")
+            dylibs.append(_read_lc_str(buf, cmd_pos, cmdsize, 24, name_off, "dylib name"))
+        elif cmd == LC_RPATH:
+            if cmdsize < 12:
+                raise ValueError(f"truncated LC_RPATH command (cmdsize={cmdsize})")
+            (path_off,) = struct.unpack_from("<I", buf, cmd_pos + 8)
+            rpaths.append(_read_lc_str(buf, cmd_pos, cmdsize, 12, path_off, "LC_RPATH"))
+        elif cmd == LC_DYLD_ENVIRONMENT:
+            raise ValueError("forbidden LC_DYLD_ENVIRONMENT load command")
+        elif cmd == LC_CODE_SIGNATURE:
+            if cmdsize != 16:
+                raise ValueError(f"invalid LC_CODE_SIGNATURE command size {cmdsize}")
+            if has_code_signature:
+                raise ValueError("duplicate LC_CODE_SIGNATURE load command")
+            dataoff, datasize = struct.unpack_from("<II", buf, cmd_pos + 8)
+            if datasize < 12 or dataoff < 32 + sizeofcmds or dataoff + datasize > size:
+                raise ValueError(
+                    f"invalid LC_CODE_SIGNATURE bounds (dataoff={dataoff}, datasize={datasize}, slice_size={size})"
+                )
+            sig_magic = buf[offset + dataoff : offset + dataoff + 4]
+            if sig_magic != CSMAGIC_EMBEDDED_SIGNATURE:
+                raise ValueError(
+                    f"invalid LC_CODE_SIGNATURE SuperBlob magic {sig_magic!r} (expected {CSMAGIC_EMBEDDED_SIGNATURE!r})"
+                )
+            has_code_signature = True
 
         cmd_pos += cmdsize
 
@@ -125,7 +199,21 @@ def parse_macho_slice(buf: bytes, offset: int, size: int) -> SliceAudit:
         flags=flags,
         min_macos=min_macos,
         dylibs=tuple(dylibs),
+        rpaths=tuple(rpaths),
+        has_code_signature=has_code_signature,
     )
+
+
+def _check_non_overlapping_ranges(path: Path, ranges: list[tuple[int, int, str]]) -> None:
+    ordered = sorted(ranges, key=lambda item: (item[0], item[1]))
+    for idx in range(1, len(ordered)):
+        prev_start, prev_end, prev_arch = ordered[idx - 1]
+        cur_start, cur_end, cur_arch = ordered[idx]
+        if prev_end > cur_start:
+            raise ValueError(
+                f"{path}: overlapping fat slices {prev_arch}[{prev_start}:{prev_end}] "
+                f"and {cur_arch}[{cur_start}:{cur_end}]"
+            )
 
 
 def inspect_macho_binary(path: Path) -> list[SliceAudit]:
@@ -138,12 +226,15 @@ def inspect_macho_binary(path: Path) -> list[SliceAudit]:
 
     if be_magic == FAT_MAGIC:
         (nfat,) = struct.unpack_from(">I", data, 4)
+        if nfat == 0:
+            raise ValueError(f"{path}: FAT_MAGIC archive contains zero slices")
         table_end = 8 + nfat * 20
+        if table_end > len(data):
+            raise ValueError(f"{path}: truncated FAT_MAGIC header table")
         slices: list[SliceAudit] = []
+        ranges: list[tuple[int, int, str]] = []
         pos = 8
         for _ in range(nfat):
-            if pos + 20 > len(data):
-                raise ValueError(f"{path}: truncated FAT_MAGIC header table")
             cpu, _sub, off, size, _align = struct.unpack_from(">IIIII", data, pos)
             pos += 20
             if off < table_end:
@@ -156,17 +247,22 @@ def inspect_macho_binary(path: Path) -> list[SliceAudit]:
                 raise ValueError(
                     f"{path}: fat table CPU {expected_arch} does not match slice arch {audit.arch}"
                 )
+            ranges.append((off, off + size, expected_arch))
             slices.append(audit)
+        _check_non_overlapping_ranges(path, ranges)
         return slices
 
     if be_magic == FAT_MAGIC_64:
         (nfat,) = struct.unpack_from(">I", data, 4)
+        if nfat == 0:
+            raise ValueError(f"{path}: FAT_MAGIC_64 archive contains zero slices")
         table_end = 8 + nfat * 32
+        if table_end > len(data):
+            raise ValueError(f"{path}: truncated FAT_MAGIC_64 header table")
         slices = []
+        ranges = []
         pos = 8
         for _ in range(nfat):
-            if pos + 32 > len(data):
-                raise ValueError(f"{path}: truncated FAT_MAGIC_64 header table")
             cpu, _sub, off, size, _align, _res = struct.unpack_from(">IIQQII", data, pos)
             pos += 32
             if off < table_end:
@@ -179,7 +275,9 @@ def inspect_macho_binary(path: Path) -> list[SliceAudit]:
                 raise ValueError(
                     f"{path}: fat64 table CPU {expected_arch} does not match slice arch {audit.arch}"
                 )
+            ranges.append((off, off + size, expected_arch))
             slices.append(audit)
+        _check_non_overlapping_ranges(path, ranges)
         return slices
 
     if le_magic == MH_MAGIC_64:
@@ -197,7 +295,11 @@ def verify_binary(
     if not slices:
         raise ValueError(f"{path}: zero Mach-O slices found")
 
-    found_archs = {s.arch for s in slices}
+    arch_list = [s.arch for s in slices]
+    if len(arch_list) != len(set(arch_list)):
+        raise ValueError(f"{path}: duplicate Mach-O architecture slices: {arch_list!r}")
+
+    found_archs = set(arch_list)
     if expected_arch == "universal":
         if found_archs != {"arm64", "x86_64"}:
             raise ValueError(f"{path}: expected universal (arm64+x86_64), got {sorted(found_archs)}")
@@ -216,9 +318,14 @@ def verify_binary(
             raise ValueError(
                 f"{path} [{s.arch}]: LC_BUILD_VERSION min macOS={s.min_macos!r} < {min_major}.0.0"
             )
+        if not s.has_code_signature:
+            raise ValueError(f"{path} [{s.arch}]: missing LC_CODE_SIGNATURE load command")
         for dep in s.dylibs:
             if not is_allowed_dylib_path(dep):
                 raise ValueError(f"{path} [{s.arch}]: non-system dylib dependency leaked: {dep}")
+        for rpath in s.rpaths:
+            if not is_allowed_rpath(rpath):
+                raise ValueError(f"{path} [{s.arch}]: forbidden LC_RPATH entry: {rpath}")
 
     return slices
 
@@ -230,15 +337,37 @@ def build_synthetic_macho(
     min_major: int = 15,
     dylib: str = "/usr/lib/libSystem.B.dylib",
     dylib_cmd: int = LC_LOAD_DYLIB,
+    rpath: str | None = None,
+    include_code_signature: bool = True,
 ) -> bytes:
-    lc_build = struct.pack("<IIIIII", LC_BUILD_VERSION, 24, PLATFORM_MACOS, min_major << 16, min_major << 16, 0)
+    cmds_list: list[bytes] = []
+    cmds_list.append(
+        struct.pack("<IIIIII", LC_BUILD_VERSION, 24, PLATFORM_MACOS, min_major << 16, min_major << 16, 0)
+    )
+
     raw_name = dylib.encode("utf-8") + b"\x00"
     pad = (8 - (len(raw_name) % 8)) % 8
     dylib_cmdsize = 24 + len(raw_name) + pad
-    lc_dylib = struct.pack("<IIIIII", dylib_cmd, dylib_cmdsize, 24, 0, 0x10000, 0x10000) + raw_name + (b"\x00" * pad)
-    cmds = lc_build + lc_dylib
-    hdr = struct.pack("<IIIIIIII", MH_MAGIC_64, cputype, 0, filetype, 2, len(cmds), flags, 0)
-    return hdr + cmds
+    cmds_list.append(
+        struct.pack("<IIIIII", dylib_cmd, dylib_cmdsize, 24, 0, 0x10000, 0x10000) + raw_name + (b"\x00" * pad)
+    )
+
+    if rpath is not None:
+        raw_rpath = rpath.encode("utf-8") + b"\x00"
+        rpad = (8 - ((12 + len(raw_rpath)) % 8)) % 8
+        rpath_cmdsize = 12 + len(raw_rpath) + rpad
+        cmds_list.append(struct.pack("<III", LC_RPATH, rpath_cmdsize, 12) + raw_rpath + (b"\x00" * rpad))
+
+    sig_payload = b""
+    if include_code_signature:
+        sig_payload = b"\xfa\xde\x0c\xc0" + b"\x00" * 12
+        cmds_len_with_sig = sum(len(c) for c in cmds_list) + 16
+        dataoff = 32 + cmds_len_with_sig
+        cmds_list.append(struct.pack("<IIII", LC_CODE_SIGNATURE, 16, dataoff, len(sig_payload)))
+
+    cmds = b"".join(cmds_list)
+    hdr = struct.pack("<IIIIIIII", MH_MAGIC_64, cputype, 0, filetype, len(cmds_list), len(cmds), flags, 0)
+    return hdr + cmds + sig_payload
 
 
 def _expect_value_error(fn, expected_substr: str, label: str) -> None:
@@ -390,6 +519,131 @@ def run_self_test() -> None:
             lambda: verify_binary(arm_bin, expected_arch="x86_64"),
             "expected single arch 'x86_64'",
             "wrong arch",
+        )
+
+        # 11. Negative: LC_LAZY_LOAD_DYLIB non-system dependency must fail
+        lazy_dylib = tmp_path / "lazy_dylib"
+        lazy_dylib.write_bytes(
+            build_synthetic_macho(
+                CPU_TYPE_ARM64,
+                dylib="/opt/homebrew/lib/liblazy.dylib",
+                dylib_cmd=LC_LAZY_LOAD_DYLIB,
+            )
+        )
+        _expect_value_error(
+            lambda: verify_binary(lazy_dylib, expected_arch="arm64"),
+            "non-system dylib dependency leaked",
+            "LC_LAZY_LOAD_DYLIB",
+        )
+
+        # 12. Positive & Negative: LC_RPATH allowlist enforcement
+        ok_rpath = tmp_path / "ok_rpath"
+        ok_rpath.write_bytes(build_synthetic_macho(CPU_TYPE_ARM64, rpath="@executable_path/../Frameworks"))
+        verify_binary(ok_rpath, expected_arch="arm64")
+
+        bad_rpath = tmp_path / "bad_rpath"
+        bad_rpath.write_bytes(build_synthetic_macho(CPU_TYPE_ARM64, rpath="/opt/homebrew/lib"))
+        _expect_value_error(
+            lambda: verify_binary(bad_rpath, expected_arch="arm64"),
+            "forbidden LC_RPATH entry",
+            "LC_RPATH /opt/homebrew/lib",
+        )
+
+        traversal_rpath = tmp_path / "traversal_rpath"
+        traversal_rpath.write_bytes(build_synthetic_macho(CPU_TYPE_ARM64, rpath="/usr/lib/../../opt/homebrew/lib"))
+        _expect_value_error(
+            lambda: verify_binary(traversal_rpath, expected_arch="arm64"),
+            "forbidden LC_RPATH entry",
+            "LC_RPATH traversal",
+        )
+
+        # 13. Negative: missing LC_CODE_SIGNATURE must fail
+        unsigned_bin = tmp_path / "unsigned_bin"
+        unsigned_bin.write_bytes(build_synthetic_macho(CPU_TYPE_ARM64, include_code_signature=False))
+        _expect_value_error(
+            lambda: verify_binary(unsigned_bin, expected_arch="arm64"),
+            "missing LC_CODE_SIGNATURE",
+            "missing LC_CODE_SIGNATURE",
+        )
+
+        # 14. Negative: duplicate arm64 slices in FAT_MAGIC must fail
+        dup_fat = (
+            struct.pack(">II", FAT_MAGIC, 2)
+            + struct.pack(">IIIII", CPU_TYPE_ARM64, 0, off_arm, len(arm_bytes), 3)
+            + struct.pack(">IIIII", CPU_TYPE_ARM64, 0, off_arm + len(arm_bytes), len(arm_bytes), 3)
+            + arm_bytes
+            + arm_bytes
+        )
+        dup_bin = tmp_path / "dup_fat"
+        dup_bin.write_bytes(dup_fat)
+        _expect_value_error(
+            lambda: verify_binary(dup_bin, expected_arch="arm64"),
+            "duplicate Mach-O architecture slices",
+            "duplicate fat slices",
+        )
+
+        # 15. Negative: overlapping slices in FAT_MAGIC and FAT_MAGIC_64 must fail
+        overlap_off_x86 = off_arm + len(arm_bytes) - 8
+        overlap_fat = (
+            struct.pack(">II", FAT_MAGIC, 2)
+            + struct.pack(">IIIII", CPU_TYPE_ARM64, 0, off_arm, len(arm_bytes), 3)
+            + struct.pack(">IIIII", CPU_TYPE_X86_64, 0, overlap_off_x86, len(x86_bytes), 3)
+            + arm_bytes[:-8]
+            + x86_bytes
+        )
+        # Keep both slices individually valid by placing x86_bytes starting at overlap_off_x86
+        # while arm_bytes claims to extend 8 bytes into x86_bytes (trailing sig_payload).
+        overlap_bin = tmp_path / "overlap_fat"
+        overlap_bin.write_bytes(overlap_fat)
+        _expect_value_error(
+            lambda: verify_binary(overlap_bin, expected_arch="universal"),
+            "overlapping fat slices",
+            "overlapping fat slices",
+        )
+
+        overlap64_off_x86 = off64_arm + len(arm_bytes) - 8
+        overlap_fat64 = (
+            struct.pack(">II", FAT_MAGIC_64, 2)
+            + struct.pack(">IIQQII", CPU_TYPE_ARM64, 0, off64_arm, len(arm_bytes), 3, 0)
+            + struct.pack(">IIQQII", CPU_TYPE_X86_64, 0, overlap64_off_x86, len(x86_bytes), 3, 0)
+            + arm_bytes[:-8]
+            + x86_bytes
+        )
+        overlap64_bin = tmp_path / "overlap_fat64"
+        overlap64_bin.write_bytes(overlap_fat64)
+        _expect_value_error(
+            lambda: verify_binary(overlap64_bin, expected_arch="universal"),
+            "overlapping fat slices",
+            "overlapping fat64 slices",
+        )
+
+        # 16. Positive: trailing-slash @loader_path/ is accepted
+        slash_rpath = tmp_path / "slash_rpath"
+        slash_rpath.write_bytes(build_synthetic_macho(CPU_TYPE_ARM64, rpath="@loader_path/"))
+        verify_binary(slash_rpath, expected_arch="arm64")
+
+        # 17. Negative: bogus zeroed LC_CODE_SIGNATURE SuperBlob magic must fail
+        bad_sig = tmp_path / "bad_sig"
+        bad_sig.write_bytes(arm_bytes[:-16] + b"\x00" * 16)
+        _expect_value_error(
+            lambda: verify_binary(bad_sig, expected_arch="arm64"),
+            "invalid LC_CODE_SIGNATURE SuperBlob magic",
+            "bad LC_CODE_SIGNATURE magic",
+        )
+
+        # 18. Negative: LC_DYLD_ENVIRONMENT must fail
+        dyld_env = tmp_path / "dyld_env"
+        lc_build = struct.pack("<IIIIII", LC_BUILD_VERSION, 24, PLATFORM_MACOS, 15 << 16, 15 << 16, 0)
+        lc_env = struct.pack("<III", LC_DYLD_ENVIRONMENT, 24, 12) + b"DYLD_X=1\x00\x00\x00\x00"
+        cmds_env = lc_build + lc_env
+        dyld_env.write_bytes(
+            struct.pack("<IIIIIIII", MH_MAGIC_64, CPU_TYPE_ARM64, 0, MH_EXECUTE, 2, len(cmds_env), MH_PIE, 0)
+            + cmds_env
+        )
+        _expect_value_error(
+            lambda: verify_binary(dyld_env, expected_arch="arm64"),
+            "forbidden LC_DYLD_ENVIRONMENT",
+            "LC_DYLD_ENVIRONMENT",
         )
 
 
