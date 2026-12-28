@@ -90,6 +90,11 @@ impl Stop {
         });
     }
 
+    /// Whether any background cleanup task or guard registered on this handle is still active.
+    pub fn has_pending_cleanup(&self) -> bool {
+        self.0.active_cleanups.load(Ordering::SeqCst) > 0
+    }
+
     /// Waits for every background cleanup task registered on this handle.
     ///
     /// Cancel-safe: dropping a timed-out future or calling this concurrently
@@ -225,5 +230,32 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(done.load(Ordering::SeqCst));
+        assert!(!stop.has_pending_cleanup());
+    }
+
+    #[tokio::test]
+    #[allow(clippy::panic)]
+    async fn has_pending_cleanup_tracks_guard_and_panicking_task() {
+        let stop = Stop::new();
+        assert!(!stop.has_pending_cleanup());
+
+        let guard = stop.begin_cleanup();
+        assert!(stop.has_pending_cleanup());
+        drop(guard);
+        assert!(!stop.has_pending_cleanup());
+
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let handle = tokio::spawn(async move {
+            let _ = release_rx.await;
+            panic!("simulated cleanup panic");
+        });
+        stop.register_cleanup(handle);
+        assert!(stop.has_pending_cleanup());
+
+        let _ = release_tx.send(());
+        tokio::time::timeout(Duration::from_secs(1), stop.wait_cleanup())
+            .await
+            .unwrap();
+        assert!(!stop.has_pending_cleanup());
     }
 }

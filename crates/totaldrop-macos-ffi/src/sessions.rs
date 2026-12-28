@@ -55,7 +55,7 @@ static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
 static SESSIONS: LazyLock<Mutex<HashMap<u64, Arc<SessionEntry>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-static DESTROYING: LazyLock<Mutex<HashMap<u64, tokio::task::AbortHandle>>> =
+static DESTROYING: LazyLock<Mutex<HashMap<u64, Option<tokio::task::AbortHandle>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// JSON-deserializable network and transfer config allowing omitted optional
@@ -238,7 +238,9 @@ where
         if let Err(join_err) = inner.await
             && join_err.is_panic()
         {
+            watch_entry.stop.cancel();
             watch_entry.clear_pending_decision();
+            watch_entry.stop.wait_cleanup().await;
             watch_entry.push_event(MacSessionEvent::task_panicked_failed(&bundle));
         }
     });
@@ -815,14 +817,24 @@ pub(crate) fn destroy_session(handle: u64) -> i32 {
     entry.stop.cancel();
     entry.clear_pending_decision();
     let stop = entry.stop.clone();
-    if let Some((mut join, inner_abort)) = lock_recover(&entry.task).take()
-        && !join.is_finished()
-    {
-        lock_recover(&DESTROYING).insert(handle, inner_abort.clone());
+    let pending_task = lock_recover(&entry.task).take();
+    let has_live_task = pending_task
+        .as_ref()
+        .is_some_and(|(join, _)| !join.is_finished());
+    if has_live_task || stop.has_pending_cleanup() {
+        let abort_slot = if has_live_task {
+            pending_task.as_ref().map(|(_, abort)| abort.clone())
+        } else {
+            None
+        };
+        // Insert before spawning so the waiter can never remove `handle` before insertion.
+        lock_recover(&DESTROYING).insert(handle, abort_slot);
         RUNTIME.spawn(async move {
-            if tokio::time::timeout(STOP_NOTICE_GRACE, &mut join)
-                .await
-                .is_err()
+            if let Some((mut join, inner_abort)) = pending_task
+                && !join.is_finished()
+                && tokio::time::timeout(STOP_NOTICE_GRACE, &mut join)
+                    .await
+                    .is_err()
             {
                 inner_abort.abort();
                 let _ = (&mut join).await;
@@ -840,8 +852,8 @@ pub(crate) fn poll_destroy_session(handle: u64, force_abort: bool) -> i32 {
     }
     let maybe_abort = lock_recover(&DESTROYING).get(&handle).cloned();
     match maybe_abort {
-        Some(abort_handle) => {
-            if force_abort {
+        Some(abort_opt) => {
+            if force_abort && let Some(abort_handle) = abort_opt {
                 abort_handle.abort();
             }
             0
@@ -943,6 +955,8 @@ mod tests {
         ));
         let expected_headline = bundle.text("errorOther");
         let entry = SessionEntry::new(expected_headline.clone());
+        let (tx, _rx) = oneshot::channel::<OfferDecision>();
+        entry.set_pending_decision(tx, false);
         let handle = register_session(Arc::clone(&entry));
 
         spawn_monitored_session(&entry, Arc::clone(&bundle), async move {
@@ -961,6 +975,8 @@ mod tests {
             );
             std::thread::sleep(std::time::Duration::from_millis(10));
         };
+        assert!(entry.stop.is_cancelled());
+        assert!(entry.take_pending_decision().is_none());
         let _ = destroy_session(handle);
         let v: serde_json::Value = serde_json::from_str(ndjson.trim()).unwrap();
         assert_eq!(v["event"], "failed");

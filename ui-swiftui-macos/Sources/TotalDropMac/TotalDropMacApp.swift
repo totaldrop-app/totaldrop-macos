@@ -222,6 +222,9 @@ public final class SecurityScopeTracker: @unchecked Sendable {
     }
 
     deinit {
+        // Late destroy-ack watchers capture `[weak securityScopes]` to avoid retain cycles;
+        // `MacAppModel` owns this tracker for the application lifetime, and `deinit` acts
+        // as the final backstop if the user force-quits after a timeout or Rust returns non-1 `rc`.
         let all: [URL] = lock.withLock {
             let values = Array(activeByPath.values)
             activeByPath.removeAll()
@@ -344,7 +347,7 @@ public final class MacAppModel {
     private let securityScopes: SecurityScopeTracker
     private var activeSessionHandle: UInt64?
     private var pollingTask: Task<Void, Never>?
-    private var pendingTeardownTasks: [UUID: Task<Void, Never>] = [:]
+    private var pendingTeardownTasks: [UUID: Task<Bool, Never>] = [:]
     private var lateDestroyAckTasks: [UInt64: Task<Void, Never>] = [:]
     private var activeVerificationWords: [String] = []
     private var activeOfferIsText: Bool = false
@@ -1245,60 +1248,78 @@ public final class MacAppModel {
                     try? await Task.sleep(for: .milliseconds(25))
                 }
                 _ = bridgeRef.destroySession(handle: handle)
-                let needsLateWatcher = await Self.awaitDestroyAck(
+                let outcome = await Self.awaitDestroyAck(
                     bridge: bridgeRef,
                     handle: handle,
                     securityScopes: securityScopesRef,
                     grace: grace,
                     initiallyForced: !sawTerminal
                 )
-                if needsLateWatcher {
+                if outcome == .timedOut {
                     self?.startLateDestroyAckWatcher(
                         bridge: bridgeRef,
                         handle: handle,
                         securityScopes: securityScopesRef
                     )
+                    return false
                 }
+                return true
             }
         }
     }
 
-    private func enqueueTeardown(_ operation: @escaping @MainActor () async -> Void) {
+    private enum DestroyAckOutcome: Equatable {
+        case confirmed
+        case failed(rc: Int32)
+        case timedOut
+        case cancelled
+    }
+
+    private func enqueueTeardown(_ operation: @escaping @MainActor () async -> Bool) {
         let taskID = UUID()
-        let task = Task { @MainActor [weak self] in
-            await operation()
+        let task = Task<Bool, Never> { @MainActor [weak self] in
+            let confirmed = await operation()
             self?.pendingTeardownTasks.removeValue(forKey: taskID)
+            return confirmed
         }
         pendingTeardownTasks[taskID] = task
     }
 
     /// Continues polling `pollDestroySession` in the background after the bounded
-    /// UI/quit wait expires with `rc == 0`, so late Rust completion still releases
-    /// pinned security scopes without blocking quit or `awaitPendingTeardowns()`.
+    /// UI/quit wait expires with `rc == 0` for any session (Send or Receive), using
+    /// bounded exponential backoff (`150ms -> 300ms -> 1s -> 2s`, max `120s`).
     private func startLateDestroyAckWatcher(
         bridge: any MacBridgeProtocol,
         handle: UInt64,
-        securityScopes: SecurityScopeTracker
+        securityScopes: SecurityScopeTracker,
+        maxDuration: Duration = .seconds(120)
     ) {
-        guard securityScopes.isPinned(session: handle), lateDestroyAckTasks[handle] == nil else {
+        guard lateDestroyAckTasks[handle] == nil else {
             return
         }
+        let backoffSchedule: [Duration] = [
+            .milliseconds(150),
+            .milliseconds(300),
+            .seconds(1),
+            .seconds(2),
+        ]
+        let deadline = ContinuousClock.now + maxDuration
         let task = Task { @MainActor [weak self, weak securityScopes] in
             defer { self?.lateDestroyAckTasks.removeValue(forKey: handle) }
-            while !Task.isCancelled {
-                guard let securityScopes, securityScopes.isPinned(session: handle) else {
-                    return
-                }
+            var step = 0
+            while !Task.isCancelled && ContinuousClock.now < deadline {
                 let rc = bridge.pollDestroySession(handle: handle, forceAbort: true)
                 if rc == 1 {
-                    securityScopes.unpin(session: handle)
+                    securityScopes?.unpin(session: handle)
                     return
                 }
                 if rc != 0 {
                     return
                 }
+                let delay = backoffSchedule[min(step, backoffSchedule.count - 1)]
+                step += 1
                 do {
-                    try await Task.sleep(for: .milliseconds(150))
+                    try await Task.sleep(for: delay)
                 } catch {
                     return
                 }
@@ -1314,7 +1335,7 @@ public final class MacAppModel {
         securityScopes: SecurityScopeTracker,
         grace: Duration,
         initiallyForced: Bool
-    ) async -> Bool {
+    ) async -> DestroyAckOutcome {
         let cleanupDeadline = ContinuousClock.now + grace
         let forcedGrace = max(grace, .seconds(2))
         var forced = initiallyForced
@@ -1343,9 +1364,12 @@ public final class MacAppModel {
         }
         if destroyRC == 1 {
             securityScopes.unpin(session: handle)
-            return false
+            return .confirmed
         }
-        return destroyRC == 0 && !cancelled && securityScopes.isPinned(session: handle)
+        if destroyRC != 0 {
+            return .failed(rc: destroyRC)
+        }
+        return cancelled ? .cancelled : .timedOut
     }
 
     /// Whether bounded stop-notice teardown tasks are still running.
@@ -1353,13 +1377,25 @@ public final class MacAppModel {
         !pendingTeardownTasks.isEmpty
     }
 
+    /// Whether background late destroy-acknowledgement watchers are still running.
+    public var hasPendingLateDestroyWatchers: Bool {
+        !lateDestroyAckTasks.isEmpty
+    }
+
     /// Awaits all in-flight bounded stop-notice teardown tasks (used on graceful quit and tests).
-    public func awaitPendingTeardowns() async {
+    /// Returns `true` when every awaited teardown completed without timing out.
+    @discardableResult
+    public func awaitPendingTeardowns() async -> Bool {
         let tasks = Array(pendingTeardownTasks.values)
         pendingTeardownTasks.removeAll()
+        var allConfirmed = true
         for task in tasks {
-            await task.value
+            let confirmed = await task.value
+            if !confirmed {
+                allConfirmed = false
+            }
         }
+        return allConfirmed
     }
 
     /// Resets a completed or failed session back to idle.
@@ -1653,27 +1689,29 @@ public final class MacAppModel {
         pollingTask?.cancel()
         pollingTask = nil
         if let handle = activeSessionHandle {
-            _ = bridge.destroySession(handle: handle)
+            let destroyRC = bridge.destroySession(handle: handle)
             activeSessionHandle = nil
-            if securityScopes.isPinned(session: handle) {
+            if destroyRC == 0 {
                 let bridgeRef = bridge
                 let securityScopesRef = securityScopes
                 let grace = stopNoticeGraceDuration
                 enqueueTeardown { [weak self] in
-                    let needsLateWatcher = await Self.awaitDestroyAck(
+                    let outcome = await Self.awaitDestroyAck(
                         bridge: bridgeRef,
                         handle: handle,
                         securityScopes: securityScopesRef,
                         grace: grace,
                         initiallyForced: false
                     )
-                    if needsLateWatcher {
+                    if outcome == .timedOut {
                         self?.startLateDestroyAckWatcher(
                             bridge: bridgeRef,
                             handle: handle,
                             securityScopes: securityScopesRef
                         )
+                        return false
                     }
+                    return true
                 }
             }
         }

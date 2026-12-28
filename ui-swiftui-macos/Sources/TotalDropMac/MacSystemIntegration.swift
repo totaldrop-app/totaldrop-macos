@@ -527,6 +527,7 @@ public final class TotalDropAppDelegate: NSObject, NSApplicationDelegate {
     private var pendingLaunchURLs: [URL] = []
     private var openWindowHandler: (@MainActor () -> Void)?
     private var activateAppHandler: @MainActor () -> Void = { NSApplication.shared.activate() }
+    private var confirmPendingCleanupQuit: (@MainActor (MacAppModel) -> Bool)?
 
     public func setMainWindowOpener(_ handler: (@MainActor () -> Void)?) {
         openWindowHandler = handler
@@ -540,6 +541,10 @@ public final class TotalDropAppDelegate: NSObject, NSApplicationDelegate {
         ensureServicesProvider().setShowMainWindowHandler { [weak self] in
             self?.showMainWindow()
         }
+    }
+
+    public func setPendingCleanupQuitConfirmerForTesting(_ handler: (@MainActor (MacAppModel) -> Bool)?) {
+        confirmPendingCleanupQuit = handler
     }
 
     public func showMainWindow() {
@@ -604,17 +609,45 @@ public final class TotalDropAppDelegate: NSObject, NSApplicationDelegate {
         routeOpenedURLs(urls)
     }
 
+    public func shouldQuitAfterPendingCleanupTimeout(model: MacAppModel) -> Bool {
+        if let confirmPendingCleanupQuit {
+            return confirmPendingCleanupQuit(model)
+        }
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = model.t("quitTotalDrop", fallback: "Quit TotalDrop")
+        // NOTE: Dedicated `quitCleanupPendingBody` key should be upstreamed to
+        // `totaldrop-core/l10n/` for full 35-locale parity prior to GA release.
+        alert.informativeText = model.t(
+            "quitCleanupPendingBody",
+            fallback: "TotalDrop is still finishing cleanup for a stopped transfer. Wait a moment or quit now."
+        )
+        alert.addButton(withTitle: model.t("keepGoing", fallback: "Keep going"))
+        alert.addButton(withTitle: model.t("quitTotalDrop", fallback: "Quit TotalDrop"))
+        return alert.runModal() == .alertSecondButtonReturn
+    }
+
     public func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard let model else { return .terminateNow }
         let policy = model.evaluateLifecyclePolicy()
         guard policy.confirmOnQuit else {
             model.stopActiveTransfer()
             if model.hasPendingTeardowns {
-                Task { @MainActor in
-                    await model.awaitPendingTeardowns()
+                Task { @MainActor [weak self] in
+                    let drained = await model.awaitPendingTeardowns()
+                    if !drained {
+                        let shouldQuit = self?.shouldQuitAfterPendingCleanupTimeout(model: model) ?? true
+                        sender.reply(toApplicationShouldTerminate: shouldQuit)
+                        return
+                    }
                     sender.reply(toApplicationShouldTerminate: true)
                 }
                 return .terminateLater
+            }
+            if model.hasPendingLateDestroyWatchers {
+                return shouldQuitAfterPendingCleanupTimeout(model: model)
+                    ? .terminateNow
+                    : .terminateCancel
             }
             return .terminateNow
         }
@@ -630,9 +663,14 @@ public final class TotalDropAppDelegate: NSObject, NSApplicationDelegate {
         let response = alert.runModal()
         if response == .alertSecondButtonReturn {
             model.stopActiveTransfer()
-            Task { @MainActor in
-                await model.awaitPendingTeardowns()
-                NSApplication.shared.reply(toApplicationShouldTerminate: true)
+            Task { @MainActor [weak self] in
+                let drained = await model.awaitPendingTeardowns()
+                if !drained {
+                    let shouldQuit = self?.shouldQuitAfterPendingCleanupTimeout(model: model) ?? true
+                    sender.reply(toApplicationShouldTerminate: shouldQuit)
+                    return
+                }
+                sender.reply(toApplicationShouldTerminate: true)
             }
             return .terminateLater
         }

@@ -1299,6 +1299,103 @@ struct LinkAndShareTests {
         #expect(lateRecorder.stoppedPaths() == [stdPath])
     }
 
+    @Test("Unpinned Receive session starts late destroy-ack watcher on timeout and reports false from awaitPendingTeardowns")
+    @MainActor
+    func unpinnedReceiveStartsLateDestroyAckWatcherOnTimeout() async throws {
+        let store = makeIsolatedStore()
+        defer { store.resetAll() }
+        let mock = MockSessionBridge()
+        mock.setDestroyPollOverride(0, for: 100)
+        let model = MacAppModel(
+            bridge: mock,
+            settingsStore: store,
+            notificationService: MacNotificationService(bridge: mock, isAppBundleRuntime: false),
+            isAppForegroundProvider: { true },
+            preferredLanguages: ["en-US"],
+            numericLocale: "en_US",
+            stopNoticeGraceDuration: .milliseconds(20)
+        )
+        model.receiveInputCode = "7-harbor-rocket"
+        model.startReceiveConnection()
+        model.stopActiveTransfer()
+
+        let drained = await model.awaitPendingTeardowns()
+        #expect(!drained)
+        #expect(model.hasPendingLateDestroyWatchers)
+
+        // Second quit while the late watcher is still active must still prompt instead of exiting immediately.
+        let delegate = TotalDropAppDelegate()
+        delegate.attachWithoutIngest(model: model)
+        var quitPrompts = 0
+        delegate.setPendingCleanupQuitConfirmerForTesting { _ in
+            quitPrompts += 1
+            return false
+        }
+        #expect(delegate.applicationShouldTerminate(NSApplication.shared) == .terminateCancel)
+        #expect(quitPrompts == 1)
+
+        delegate.setPendingCleanupQuitConfirmerForTesting { _ in
+            quitPrompts += 1
+            return true
+        }
+        #expect(delegate.applicationShouldTerminate(NSApplication.shared) == .terminateNow)
+        #expect(quitPrompts == 2)
+
+        mock.setDestroyPollOverride(1, for: 100)
+        let waitDeadline = ContinuousClock.now + .seconds(5)
+        while model.hasPendingLateDestroyWatchers && ContinuousClock.now < waitDeadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(!model.hasPendingLateDestroyWatchers)
+
+        // Normal confirmation returns true.
+        let okMock = MockSessionBridge()
+        let okModel = MacAppModel(
+            bridge: okMock,
+            settingsStore: store,
+            notificationService: MacNotificationService(bridge: okMock, isAppBundleRuntime: false),
+            isAppForegroundProvider: { true },
+            preferredLanguages: ["en-US"],
+            numericLocale: "en_US",
+            stopNoticeGraceDuration: .milliseconds(20)
+        )
+        okModel.receiveInputCode = "7-harbor-rocket"
+        okModel.startReceiveConnection()
+        okModel.stopActiveTransfer()
+        let okDrained = await okModel.awaitPendingTeardowns()
+        #expect(okDrained)
+        #expect(!okModel.hasPendingLateDestroyWatchers)
+    }
+
+    @Test("AppDelegate consults pending-cleanup quit confirmer after teardown timeout")
+    @MainActor
+    func appDelegatePendingCleanupQuitConfirmer() {
+        let store = makeIsolatedStore()
+        defer { store.resetAll() }
+        let mock = MockSessionBridge()
+        let model = MacAppModel(
+            bridge: mock,
+            settingsStore: store,
+            preferredLanguages: ["en-US"],
+            numericLocale: "en_US"
+        )
+        let delegate = TotalDropAppDelegate()
+        var callCount = 0
+        delegate.setPendingCleanupQuitConfirmerForTesting { _ in
+            callCount += 1
+            return false
+        }
+        #expect(!delegate.shouldQuitAfterPendingCleanupTimeout(model: model))
+        #expect(callCount == 1)
+
+        delegate.setPendingCleanupQuitConfirmerForTesting { _ in
+            callCount += 1
+            return true
+        }
+        #expect(delegate.shouldQuitAfterPendingCleanupTimeout(model: model))
+        #expect(callCount == 2)
+    }
+
     @Test("Default relay URL matches core /v0/relay path")
     @MainActor
     func defaultRelayMatchesCorePath() {

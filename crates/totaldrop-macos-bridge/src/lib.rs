@@ -1267,6 +1267,12 @@ impl MacStopHandle {
         &self.inner
     }
 
+    /// Whether any background cleanup task or guard registered on the underlying [`Stop`] handle is still active.
+    #[must_use]
+    pub fn has_pending_cleanup(&self) -> bool {
+        self.inner.has_pending_cleanup()
+    }
+
     /// Waits for any background cleanup tasks (such as aborted receive streams)
     /// registered on the underlying [`Stop`] handle.
     pub async fn wait_cleanup(&self) {
