@@ -29,7 +29,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 ARM64_PLACEHOLDER = "REPLACE_WITH_CI_ARM64_DMG_SHA256"
 X86_64_PLACEHOLDER = "REPLACE_WITH_CI_X86_64_DMG_SHA256"
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
-VERSION_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.]+)?$")
+VERSION_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$")
 TAG_PREFIX_RE = re.compile(r"^[A-Za-z0-9._/-]+$")
 
 
@@ -114,8 +114,7 @@ def render_dual_cask(
         "\n"
         '  app "TotalDrop.app"\n'
         "\n"
-        "  uninstall quit:    \"app.totaldrop.mac\",\n"
-        "            pkgutil: \"app.totaldrop.mac.pkg\"\n"
+        "  uninstall quit: \"app.totaldrop.mac\"\n"
         "\n"
         "  zap trash: [\n"
         '    "~/Library/Application Scripts/app.totaldrop.mac",\n'
@@ -170,8 +169,7 @@ def render_single_arch_cask(
         "\n"
         '  app "TotalDrop.app"\n'
         "\n"
-        "  uninstall quit:    \"app.totaldrop.mac\",\n"
-        "            pkgutil: \"app.totaldrop.mac.pkg\"\n"
+        "  uninstall quit: \"app.totaldrop.mac\"\n"
         "\n"
         "  zap trash: [\n"
         '    "~/Library/Application Scripts/app.totaldrop.mac",\n'
@@ -220,8 +218,16 @@ def run_self_test() -> None:
     assert sample_arm in rendered_dual and sample_x86 in rendered_dual
     assert "~/Library/Application Support/TotalDrop" in rendered_dual
     assert 'depends_on macos: ">= :sequoia"' in rendered_dual
-    assert 'uninstall quit:    "app.totaldrop.mac",' in rendered_dual
-    assert 'pkgutil: "app.totaldrop.mac.pkg"' in rendered_dual
+    assert 'uninstall quit: "app.totaldrop.mac"' in rendered_dual
+    assert "pkgutil:" not in rendered_dual
+
+    rendered_hyphen = render_dual_cask(
+        "0.3.0-beta-6",
+        arm64_sha256=sample_arm,
+        x86_64_sha256=sample_x86,
+        allow_placeholder=False,
+    )
+    assert 'version "0.3.0-beta-6"' in rendered_hyphen
 
     rendered_x86 = render_single_arch_cask(
         version,
@@ -230,7 +236,8 @@ def run_self_test() -> None:
         allow_placeholder=False,
     )
     assert sample_x86 in rendered_x86
-    assert 'pkgutil: "app.totaldrop.mac.pkg"' in rendered_x86
+    assert 'uninstall quit: "app.totaldrop.mac"' in rendered_x86
+    assert "pkgutil:" not in rendered_x86
 
     # Negative test: placeholder must fail when allow_placeholder=False.
     try:
