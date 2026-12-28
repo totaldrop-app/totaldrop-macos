@@ -25,8 +25,10 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import plistlib
 import shutil
+import stat
 import struct
 import subprocess
 import sys
@@ -42,34 +44,98 @@ EXPECTED_PRIVACY_API_REASONS: dict[str, frozenset[str]] = {
 
 
 def verify_privacy_manifest(manifest_path: Path, label: str) -> None:
-    if not manifest_path.is_file() or manifest_path.stat().st_size == 0:
-        raise ValueError(f"missing or empty PrivacyInfo.xcprivacy for {label}: {manifest_path}")
+    if manifest_path.is_symlink():
+        raise ValueError(f"{label}: PrivacyInfo.xcprivacy must not be a symlink: {manifest_path}")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
-        ET.parse(manifest_path)
+        fd = os.open(manifest_path, flags)
+    except OSError as exc:
+        raise ValueError(
+            f"missing or unreadable PrivacyInfo.xcprivacy for {label}: {manifest_path} ({exc})"
+        ) from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size == 0:
+            raise ValueError(
+                f"missing, non-regular, or empty PrivacyInfo.xcprivacy for {label}: {manifest_path}"
+            )
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            raw = fh.read()
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if not raw:
+        raise ValueError(f"empty PrivacyInfo.xcprivacy for {label}: {manifest_path}")
+    try:
+        ET.fromstring(raw)
     except ET.ParseError as exc:
         raise ValueError(f"{label}: invalid XML in PrivacyInfo.xcprivacy ({exc})") from exc
-    data = plistlib.loads(manifest_path.read_bytes())
+    try:
+        data = plistlib.loads(raw)
+    except (plistlib.InvalidFileException, ET.ParseError, ValueError) as exc:
+        raise ValueError(f"{label}: invalid plist in PrivacyInfo.xcprivacy ({exc})") from exc
     if not isinstance(data, dict):
         raise ValueError(f"{label}: PrivacyInfo.xcprivacy root must be a dict")
-    if data.get("NSPrivacyTracking") is not False:
-        raise ValueError(f"{label}: NSPrivacyTracking must be false")
-    if data.get("NSPrivacyTrackingDomains") != []:
-        raise ValueError(f"{label}: NSPrivacyTrackingDomains must be empty")
-    if data.get("NSPrivacyCollectedDataTypes") != []:
-        raise ValueError(f"{label}: NSPrivacyCollectedDataTypes must be empty")
+    tracking = data.get("NSPrivacyTracking")
+    if not isinstance(tracking, bool) or tracking is not False:
+        raise ValueError(f"{label}: NSPrivacyTracking must be boolean false")
+    domains = data.get("NSPrivacyTrackingDomains")
+    if not isinstance(domains, list) or domains != []:
+        raise ValueError(f"{label}: NSPrivacyTrackingDomains must be an empty list")
+    collected = data.get("NSPrivacyCollectedDataTypes")
+    if not isinstance(collected, list) or collected != []:
+        raise ValueError(f"{label}: NSPrivacyCollectedDataTypes must be an empty list")
     apis = data.get("NSPrivacyAccessedAPITypes")
     if not isinstance(apis, list):
         raise ValueError(f"{label}: NSPrivacyAccessedAPITypes must be a list")
-    by_type = {
-        item.get("NSPrivacyAccessedAPIType"): set(item.get("NSPrivacyAccessedAPITypeReasons", []))
-        for item in apis
-        if isinstance(item, dict)
-    }
-    for api_type, expected_reasons in EXPECTED_PRIVACY_API_REASONS.items():
-        missing = sorted(expected_reasons - by_type.get(api_type, set()))
-        if missing:
+    by_type: dict[str, set[str]] = {}
+    for idx, item in enumerate(apis):
+        if not isinstance(item, dict):
+            raise ValueError(f"{label}: NSPrivacyAccessedAPITypes[{idx}] must be a dict")
+        api_type = item.get("NSPrivacyAccessedAPIType")
+        if not isinstance(api_type, str) or not api_type:
             raise ValueError(
-                f"{label}: PrivacyInfo.xcprivacy missing {api_type} reason(s): {', '.join(missing)}"
+                f"{label}: NSPrivacyAccessedAPITypes[{idx}].NSPrivacyAccessedAPIType must be a non-empty string"
+            )
+        if api_type in by_type:
+            raise ValueError(f"{label}: duplicate NSPrivacyAccessedAPIType entry: {api_type}")
+        reasons = item.get("NSPrivacyAccessedAPITypeReasons")
+        if not isinstance(reasons, list):
+            raise ValueError(
+                f"{label}: NSPrivacyAccessedAPITypeReasons for {api_type} must be a list of strings"
+            )
+        if not all(isinstance(reason, str) and reason for reason in reasons):
+            raise ValueError(
+                f"{label}: NSPrivacyAccessedAPITypeReasons for {api_type} must contain only non-empty strings"
+            )
+        if len(reasons) != len(set(reasons)):
+            raise ValueError(
+                f"{label}: duplicate NSPrivacyAccessedAPITypeReasons entry for {api_type}"
+            )
+        by_type[api_type] = set(reasons)
+    unexpected_types = sorted(set(by_type) - set(EXPECTED_PRIVACY_API_REASONS))
+    if unexpected_types:
+        raise ValueError(
+            f"{label}: PrivacyInfo.xcprivacy contains unexpected API type(s): {', '.join(unexpected_types)}"
+        )
+    missing_types = sorted(set(EXPECTED_PRIVACY_API_REASONS) - set(by_type))
+    if missing_types:
+        raise ValueError(
+            f"{label}: PrivacyInfo.xcprivacy missing API type(s): {', '.join(missing_types)}"
+        )
+    for api_type, expected_reasons in EXPECTED_PRIVACY_API_REASONS.items():
+        actual_reasons = by_type[api_type]
+        if actual_reasons != expected_reasons:
+            missing = sorted(expected_reasons - actual_reasons)
+            extra = sorted(actual_reasons - expected_reasons)
+            parts: list[str] = []
+            if missing:
+                parts.append(f"missing {', '.join(missing)}")
+            if extra:
+                parts.append(f"unexpected {', '.join(extra)}")
+            raise ValueError(
+                f"{label}: PrivacyInfo.xcprivacy {api_type} reason mismatch ({'; '.join(parts)})"
             )
 
 
@@ -738,6 +804,99 @@ def run_self_test() -> None:
                 pass
             else:
                 raise AssertionError(f"expected missing 0A2A.1 reason for {label} to fail")
+
+            def _assert_rejected(case_name: str, payload: bytes) -> None:
+                target_privacy.write_bytes(payload)
+                try:
+                    verify_privacy_manifest(target_privacy, label)
+                except ValueError:
+                    pass
+                else:
+                    raise AssertionError(f"expected {case_name} for {label} to fail")
+
+            def _mutate(mutator) -> bytes:
+                clone = plistlib.loads(orig_privacy)
+                mutator(clone)
+                return plistlib.dumps(clone, fmt=plistlib.FMT_XML)
+
+            _assert_rejected(
+                "extra bogus reason",
+                _mutate(
+                    lambda d: d["NSPrivacyAccessedAPITypes"][2]["NSPrivacyAccessedAPITypeReasons"].append("BOGUS.99")
+                ),
+            )
+            _assert_rejected(
+                "unexpected DiskSpace category",
+                _mutate(
+                    lambda d: d["NSPrivacyAccessedAPITypes"].append(
+                        {
+                            "NSPrivacyAccessedAPIType": "NSPrivacyAccessedAPICategoryDiskSpace",
+                            "NSPrivacyAccessedAPITypeReasons": ["E174.1"],
+                        }
+                    )
+                ),
+            )
+            _assert_rejected(
+                "duplicate API dict overwrite",
+                _mutate(
+                    lambda d: d["NSPrivacyAccessedAPITypes"].insert(
+                        0,
+                        {
+                            "NSPrivacyAccessedAPIType": "NSPrivacyAccessedAPICategorySystemBootTime",
+                            "NSPrivacyAccessedAPITypeReasons": ["BAD.1"],
+                        },
+                    )
+                ),
+            )
+            _assert_rejected(
+                "non-dict entry in NSPrivacyAccessedAPITypes",
+                _mutate(lambda d: d["NSPrivacyAccessedAPITypes"].append("junk")),
+            )
+            _assert_rejected(
+                "non-string element in reasons",
+                _mutate(
+                    lambda d: d["NSPrivacyAccessedAPITypes"][2]["NSPrivacyAccessedAPITypeReasons"].append(1)
+                ),
+            )
+            _assert_rejected(
+                "integer instead of reasons list",
+                _mutate(lambda d: d["NSPrivacyAccessedAPITypes"][2].__setitem__("NSPrivacyAccessedAPITypeReasons", 123)),
+            )
+            _assert_rejected(
+                "dict instead of reasons list",
+                _mutate(
+                    lambda d: d["NSPrivacyAccessedAPITypes"][2].__setitem__(
+                        "NSPrivacyAccessedAPITypeReasons", {"35F9.1": True}
+                    )
+                ),
+            )
+            _assert_rejected(
+                "duplicate reason code",
+                _mutate(
+                    lambda d: d["NSPrivacyAccessedAPITypes"][2]["NSPrivacyAccessedAPITypeReasons"].append("35F9.1")
+                ),
+            )
+            _assert_rejected(
+                "integer NSPrivacyTracking",
+                _mutate(lambda d: d.__setitem__("NSPrivacyTracking", 0)),
+            )
+            _assert_rejected(
+                "invalid XML plist",
+                b"<?xml version='1.0'?><plist version='1.0'><notadict/></plist>",
+            )
+
+            symlink_target = tmp_path / f"valid-privacy-{label}.xcprivacy"
+            symlink_target.write_bytes(orig_privacy)
+            target_privacy.unlink()
+            target_privacy.symlink_to(symlink_target)
+            try:
+                verify_privacy_manifest(target_privacy, label)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError(f"expected symlinked PrivacyInfo.xcprivacy for {label} to fail")
+            target_privacy.unlink()
+            symlink_target.unlink()
             target_privacy.write_bytes(orig_privacy)
 
         # Entitlement / provisioning-profile pairing self-tests:
