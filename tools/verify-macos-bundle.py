@@ -29,6 +29,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
@@ -410,7 +411,105 @@ def verify_dmg(dmg_path: Path, sums_path: Path | None, check_native: bool = Fals
         subprocess.run(["hdiutil", "verify", str(dmg_path)], check=True, stdout=subprocess.DEVNULL)
 
 
-def verify_pkg(pkg_path: Path, sums_path: Path | None, check_native: bool = False) -> None:
+def _parse_safe_xml(xml_text: str, label: str) -> ET.Element:
+    upper = xml_text.upper()
+    if "<!DOCTYPE" in upper or "<!ENTITY" in upper:
+        raise ValueError(f"{label}: XML must not contain DOCTYPE or ENTITY declarations")
+    try:
+        root = ET.fromstring(xml_text)
+    except ET.ParseError as exc:
+        raise ValueError(f"{label}: invalid XML ({exc})") from exc
+    for elem in root.iter():
+        if "{" in elem.tag or "}" in elem.tag:
+            raise ValueError(f"{label}: XML namespaces are forbidden ({elem.tag!r})")
+    return root
+
+
+def _parse_macos_version_tuple(raw: str) -> tuple[int, int]:
+    parts = raw.strip().split(".")
+    if not parts or not all(part.isdigit() for part in parts):
+        raise ValueError(f"invalid macOS version string: {raw!r}")
+    major = int(parts[0])
+    minor = int(parts[1]) if len(parts) > 1 else 0
+    return (major, minor)
+
+
+def verify_pkg_distribution_xml(
+    xml_text: str,
+    expected_arch: str | None = None,
+    min_major: int = 15,
+) -> None:
+    root = _parse_safe_xml(xml_text, "Distribution")
+    if root.tag != "installer-gui-script":
+        raise ValueError(f"Distribution: unexpected root tag {root.tag!r}")
+
+    if root.findall(".//script"):
+        raise ValueError("Distribution: embedded <script> blocks are forbidden")
+
+    options_elems = root.findall("options")
+    if len(options_elems) != 1:
+        raise ValueError(f"Distribution: expected exactly one <options> element, found {len(options_elems)}")
+    options = options_elems[0]
+    if options.attrib.get("require-scripts") != "false":
+        raise ValueError(
+            f"Distribution: <options require-scripts> must be 'false', got {options.attrib.get('require-scripts')!r}"
+        )
+    if options.attrib.get("customize") != "never":
+        raise ValueError(
+            f"Distribution: <options customize> must be 'never', got {options.attrib.get('customize')!r}"
+        )
+
+    host_archs_raw = options.attrib.get("hostArchitectures", "")
+    host_archs = {a.strip() for a in host_archs_raw.split(",") if a.strip()}
+    if not host_archs:
+        raise ValueError("Distribution: <options hostArchitectures> must not be empty")
+    if expected_arch == "universal":
+        if host_archs != {"arm64", "x86_64"}:
+            raise ValueError(
+                f"Distribution: expected hostArchitectures arm64,x86_64 for universal, got {sorted(host_archs)}"
+            )
+    elif expected_arch in ("arm64", "x86_64"):
+        if host_archs != {expected_arch}:
+            raise ValueError(
+                f"Distribution: expected hostArchitectures {expected_arch!r}, got {sorted(host_archs)}"
+            )
+
+    os_versions = root.findall("./volume-check/allowed-os-versions/os-version")
+    if not os_versions:
+        raise ValueError("Distribution: missing <volume-check>/<allowed-os-versions>/<os-version>")
+    for elem in os_versions:
+        min_attr = elem.attrib.get("min")
+        if not min_attr:
+            raise ValueError("Distribution: <os-version> missing min attribute")
+        ver = _parse_macos_version_tuple(min_attr)
+        if ver < (min_major, 0):
+            raise ValueError(f"Distribution: <os-version min={min_attr!r}> is below {min_major}.0")
+
+
+def verify_pkg_component_package_info(xml_text: str) -> None:
+    root = _parse_safe_xml(xml_text, "PackageInfo")
+    if root.tag != "pkg-info":
+        raise ValueError(f"PackageInfo: unexpected root tag {root.tag!r}")
+    if root.findall(".//relocate"):
+        raise ValueError("PackageInfo: bundle relocation (<relocate>) must be disabled")
+    if root.findall(".//scripts"):
+        raise ValueError("PackageInfo: installer <scripts> are forbidden")
+
+
+def _validate_xar_toc_entry(pkg_path: Path, entry: str) -> None:
+    if not entry or entry.startswith("/") or entry.startswith("-") or "\\" in entry or "\x00" in entry:
+        raise ValueError(f"{pkg_path}: unsafe XAR TOC path: {entry!r}")
+    segments = entry.split("/")
+    if any(seg in (".", "..") for seg in segments):
+        raise ValueError(f"{pkg_path}: unsafe XAR TOC path segment: {entry!r}")
+
+
+def verify_pkg(
+    pkg_path: Path,
+    sums_path: Path | None,
+    check_native: bool = False,
+    expected_arch: str | None = None,
+) -> None:
     if not pkg_path.is_file() or pkg_path.stat().st_size < 4:
         raise ValueError(f"missing or empty PKG: {pkg_path}")
     header = pkg_path.read_bytes()[:4]
@@ -419,10 +518,46 @@ def verify_pkg(pkg_path: Path, sums_path: Path | None, check_native: bool = Fals
     verify_sha256_entry(pkg_path, sums_path)
     if check_native and shutil.which("xar"):
         toc = subprocess.check_output(["xar", "-tf", str(pkg_path)], text=True).splitlines()
+        for entry in toc:
+            _validate_xar_toc_entry(pkg_path, entry)
         if "Distribution" not in toc:
             raise ValueError(f"{pkg_path}: XAR archive missing Distribution manifest (entries={toc!r})")
         if not any(entry.endswith(".pkg") or ".pkg/" in entry for entry in toc):
             raise ValueError(f"{pkg_path}: XAR archive missing component package payload")
+        if any("scripts" in [p.lower() for p in entry.split("/")] for entry in toc):
+            raise ValueError(f"{pkg_path}: XAR archive must not contain installer Scripts payload")
+
+        pkg_info_entries = [entry for entry in toc if entry.endswith("/PackageInfo") or entry == "PackageInfo"]
+        if not pkg_info_entries:
+            raise ValueError(f"{pkg_path}: XAR archive missing component PackageInfo manifest")
+
+        abs_pkg = pkg_path.resolve()
+        with tempfile.TemporaryDirectory() as xar_tmp:
+            extract_dir = Path(xar_tmp).resolve()
+            # Apple's xar_extract_tofile() does not mkdir -p parent directories when
+            # extracting nested entries without also extracting their parent directory entries.
+            for entry in pkg_info_entries:
+                parent = (extract_dir / entry).parent.resolve()
+                if not parent.is_relative_to(extract_dir):
+                    raise ValueError(f"{pkg_path}: XAR entry parent escapes extract dir: {entry!r}")
+                parent.mkdir(parents=True, exist_ok=True)
+            subprocess.run(
+                ["xar", "-xf", str(abs_pkg), "Distribution", *pkg_info_entries],
+                cwd=extract_dir,
+                check=True,
+            )
+            dist_path = extract_dir / "Distribution"
+            if dist_path.is_symlink() or not dist_path.is_file() or not dist_path.resolve().is_relative_to(extract_dir):
+                raise ValueError(f"{pkg_path}: extracted Distribution is not a confined regular file")
+            verify_pkg_distribution_xml(
+                dist_path.read_text(encoding="utf-8"),
+                expected_arch=expected_arch,
+            )
+            for entry in pkg_info_entries:
+                info_path = extract_dir / entry
+                if info_path.is_symlink() or not info_path.is_file() or not info_path.resolve().is_relative_to(extract_dir):
+                    raise ValueError(f"{pkg_path}: extracted {entry} is not a confined regular file")
+                verify_pkg_component_package_info(info_path.read_text(encoding="utf-8"))
 
 
 def run_self_test() -> None:
@@ -682,6 +817,144 @@ def run_self_test() -> None:
         ):
             assert not is_allowed_dylib_path(bad_dep), f"expected rejection for {bad_dep}"
 
+        # Regression tests: Distribution XML and component PackageInfo verification.
+        valid_dist_arm64 = (
+            '<?xml version="1.0" encoding="utf-8"?>'
+            '<installer-gui-script minSpecVersion="2">'
+            '<options customize="never" require-scripts="false" hostArchitectures="arm64"/>'
+            '<volume-check><allowed-os-versions><os-version min="15.0"/></allowed-os-versions></volume-check>'
+            "</installer-gui-script>"
+        )
+        verify_pkg_distribution_xml(valid_dist_arm64, expected_arch="arm64")
+        verify_pkg_distribution_xml(
+            valid_dist_arm64.replace('hostArchitectures="arm64"', 'hostArchitectures="arm64,x86_64"'),
+            expected_arch="universal",
+        )
+        for bad_label, bad_xml, arch in (
+            (
+                "old min OS",
+                valid_dist_arm64.replace('min="15.0"', 'min="14.0"'),
+                "arm64",
+            ),
+            (
+                "require-scripts true",
+                valid_dist_arm64.replace('require-scripts="false"', 'require-scripts="true"'),
+                "arm64",
+            ),
+            (
+                "embedded script",
+                valid_dist_arm64.replace("</installer-gui-script>", "<script>alert()</script></installer-gui-script>"),
+                "arm64",
+            ),
+            (
+                "arch mismatch",
+                valid_dist_arm64,
+                "x86_64",
+            ),
+            (
+                "doctype rejected",
+                '<!DOCTYPE x><installer-gui-script/>',
+                "arm64",
+            ),
+            (
+                "duplicate options",
+                valid_dist_arm64.replace(
+                    "</installer-gui-script>",
+                    '<options customize="always" require-scripts="true" hostArchitectures="arm64"/></installer-gui-script>',
+                ),
+                "arm64",
+            ),
+            (
+                "namespaced script",
+                valid_dist_arm64.replace(
+                    "</installer-gui-script>",
+                    '<script xmlns="http://example.invalid">alert()</script></installer-gui-script>',
+                ),
+                "arm64",
+            ),
+        ):
+            try:
+                verify_pkg_distribution_xml(bad_xml, expected_arch=arch)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError(f"expected Distribution XML rejection for {bad_label}")
+
+        valid_pkg_info = '<pkg-info identifier="app.totaldrop.mac.pkg"><bundle-version/></pkg-info>'
+        verify_pkg_component_package_info(valid_pkg_info)
+        for bad_label, bad_info in (
+            ("relocate", '<pkg-info><relocate><bundle id="app.totaldrop.mac"/></relocate></pkg-info>'),
+            ("scripts", '<pkg-info><scripts><postinstall file="./postinstall"/></scripts></pkg-info>'),
+            ("wrong root", "<other/>"),
+            ("namespaced relocate", '<pkg-info><relocate xmlns="http://example.invalid"/></pkg-info>'),
+        ):
+            try:
+                verify_pkg_component_package_info(bad_info)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError(f"expected PackageInfo rejection for {bad_label}")
+
+        # Regression tests with a mock `xar` binary verifying parent-dir creation before
+        # extraction, option-injection rejection, nested Scripts rejection, and missing PackageInfo.
+        import os
+
+        fake_xar_dir = tmp_path / "fake_xar_bin"
+        fake_xar_dir.mkdir()
+        fake_xar = fake_xar_dir / "xar"
+        fake_xar.write_text(
+            "#!/usr/bin/env python3\n"
+            "import os, pathlib, sys\n"
+            "mode = sys.argv[1]\n"
+            "if mode == '-tf':\n"
+            "    print(os.environ['FAKE_XAR_TOC'], end='')\n"
+            "elif mode == '-xf':\n"
+            "    for name in sys.argv[3:]:\n"
+            "        p = pathlib.Path(name)\n"
+            "        if not p.parent.is_dir():\n"
+            "            raise SystemExit(f'ENOENT parent missing for {name}')\n"
+            "        if name == 'Distribution':\n"
+            "            p.write_text(os.environ['FAKE_XAR_DIST'], encoding='utf-8')\n"
+            "        else:\n"
+            "            p.write_text(os.environ['FAKE_XAR_PKGINFO'], encoding='utf-8')\n"
+            "else:\n"
+            "    raise SystemExit(f'unexpected xar mode {mode}')\n",
+            encoding="utf-8",
+        )
+        fake_xar.chmod(0o755)
+        old_path = os.environ.get("PATH", "")
+        try:
+            os.environ["PATH"] = f"{fake_xar_dir}:{old_path}"
+            os.environ["FAKE_XAR_DIST"] = valid_dist_arm64
+            os.environ["FAKE_XAR_PKGINFO"] = valid_pkg_info
+            os.environ["FAKE_XAR_TOC"] = (
+                "Distribution\nTotalDrop-component.pkg\nTotalDrop-component.pkg/PackageInfo\n"
+            )
+            verify_pkg(valid_pkg, sums, check_native=True, expected_arch="arm64")
+
+            for bad_label, bad_toc in (
+                ("missing PackageInfo", "Distribution\nTotalDrop-component.pkg\n"),
+                (
+                    "nested lowercase scripts",
+                    "Distribution\nTotalDrop-component.pkg\nTotalDrop-component.pkg/PackageInfo\nTotalDrop-component.pkg/scripts/postinstall\n",
+                ),
+                (
+                    "leading dash option injection",
+                    "Distribution\nTotalDrop-component.pkg\n-C/PackageInfo\n",
+                ),
+            ):
+                os.environ["FAKE_XAR_TOC"] = bad_toc
+                try:
+                    verify_pkg(valid_pkg, sums, check_native=True, expected_arch="arm64")
+                except ValueError:
+                    pass
+                else:
+                    raise AssertionError(f"expected native verify_pkg rejection for {bad_label}")
+        finally:
+            os.environ["PATH"] = old_path
+            for k in ("FAKE_XAR_TOC", "FAKE_XAR_DIST", "FAKE_XAR_PKGINFO"):
+                os.environ.pop(k, None)
+
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
@@ -715,7 +988,12 @@ def main() -> int:
     if args.dmg is not None:
         verify_dmg(args.dmg, args.sha256sums, check_native=args.check_native)
     if args.pkg is not None:
-        verify_pkg(args.pkg, args.sha256sums, check_native=args.check_native)
+        verify_pkg(
+            args.pkg,
+            args.sha256sums,
+            check_native=args.check_native,
+            expected_arch=args.arch,
+        )
 
     target = args.app or args.pkg or args.dmg
     print(f"macOS artifact verified OK: {target} (v{args.version} build {args.build_number})")

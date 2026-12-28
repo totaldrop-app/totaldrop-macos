@@ -119,7 +119,11 @@ def check_swift_no_crypto_and_beam_drop() -> None:
         fail("ShareViewController.swift must decode camelCase isRtl matching Rust totaldrop_mac_ui_bundle_json")
 
 
-_SECRET_REF_RE = re.compile(r"(?:^|[^A-Za-z0-9_])secrets(?:\s*\.|\s*\[)")
+_SECRET_REF_RE = re.compile(r"(?:^|[^A-Za-z0-9_])secrets(?:\s*\.|\s*\[)", re.IGNORECASE)
+_SECRET_IDENT_RE = re.compile(r"\bsecrets\b", re.IGNORECASE)
+_YAML_IF_KEY_RE = re.compile(r"^(['\"]?)if\1\s*:(.*)$", re.IGNORECASE)
+_YAML_SECRETS_KEY_RE = re.compile(r"^(['\"]?)secrets\1\s*:", re.IGNORECASE)
+_VALIDATE_CONFIG_CALL_RE = re.compile(r"\btotaldrop_mac_validate_config_json\s*\(")
 _BLOCK_SCALAR_IND_RE = re.compile(r"^[|>](?:[+-]([1-9])?|([1-9])[+-]?)?$")
 _JOB_KEY_RE = re.compile(r"^( +)(?:(['\"])([A-Za-z0-9_-]+)\2|([A-Za-z0-9_-]+)):(?:([ \t]+)(.*)|(\{.*))?$")
 _JOBS_HEADER_RE = re.compile(r"^(['\"]?)jobs\1:\s*(.*)$")
@@ -130,7 +134,7 @@ def _unquote_yaml_scalar(val: str) -> str:
     if len(s) >= 2 and s[0] == s[-1] == "'":
         return s[1:-1].replace("''", "'")
     if len(s) >= 2 and s[0] == s[-1] == '"':
-        return re.sub(r'\\([\\"])', r"\1", s[1:-1])
+        return _decode_yaml_double_quoted_scalars(s)[1:-1]
     return s
 
 
@@ -582,6 +586,436 @@ def _job_has_macos_release_env(job_lines: list[tuple[str, str, bool, bool]]) -> 
     return env_vals == ["macos-release"]
 
 
+_YAML_SIMPLE_ESCAPES = {
+    "0": "\x00",
+    "a": "\a",
+    "b": "\b",
+    "t": "\t",
+    "\t": "\t",
+    "n": "\n",
+    "v": "\v",
+    "f": "\f",
+    "r": "\r",
+    "e": "\x1b",
+    " ": " ",
+    '"': '"',
+    "/": "/",
+    "\\": "\\",
+    "N": "\x85",
+    "_": "\xa0",
+}
+
+
+def _decode_yaml_double_quoted_scalars(text: str) -> str:
+    """Decode YAML double-quoted escape sequences and line continuations across `text`.
+
+    Leaves single-quoted scalars and unquoted text untouched so `\\x73ecrets` or
+    `sec\\\\\\n  rets` inside double quotes becomes visible to secret scanners.
+    """
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    in_single = False
+    in_double = False
+    while i < n:
+        ch = text[i]
+        if in_single:
+            out.append(ch)
+            if ch == "'":
+                if i + 1 < n and text[i + 1] == "'":
+                    out.append("'")
+                    i += 2
+                    continue
+                in_single = False
+            i += 1
+            continue
+        if in_double:
+            if ch == "\\" and i + 1 < n:
+                nxt = text[i + 1]
+                if nxt in ("\n", "\r"):
+                    # YAML escaped line break drops the newline and leading indentation.
+                    i += 2
+                    if nxt == "\r" and i < n and text[i] == "\n":
+                        i += 1
+                    while i < n and text[i] in " \t":
+                        i += 1
+                    continue
+                if nxt == "x" and i + 3 < n:
+                    hx = text[i + 2 : i + 4]
+                    if all(c in "0123456789abcdefABCDEF" for c in hx):
+                        out.append(chr(int(hx, 16)))
+                        i += 4
+                        continue
+                if nxt == "u" and i + 5 < n:
+                    hx = text[i + 2 : i + 6]
+                    if all(c in "0123456789abcdefABCDEF" for c in hx):
+                        out.append(chr(int(hx, 16)))
+                        i += 6
+                        continue
+                if nxt == "U" and i + 9 < n:
+                    hx = text[i + 2 : i + 10]
+                    if all(c in "0123456789abcdefABCDEF" for c in hx):
+                        cp = int(hx, 16)
+                        if 0 <= cp <= 0x10FFFF:
+                            out.append(chr(cp))
+                            i += 10
+                            continue
+                if nxt in _YAML_SIMPLE_ESCAPES:
+                    out.append(_YAML_SIMPLE_ESCAPES[nxt])
+                    i += 2
+                    continue
+                out.append(nxt)
+                i += 2
+                continue
+            out.append(ch)
+            if ch == '"':
+                in_double = False
+            i += 1
+            continue
+        if ch == "'":
+            # Only enter single-quote mode at scalar start (not mid-word apostrophes).
+            if i == 0 or text[i - 1] in " \t\r\n:,[{":
+                in_single = True
+            out.append(ch)
+            i += 1
+            continue
+        if ch == '"':
+            if i == 0 or text[i - 1] in " \t\r\n:,[{":
+                in_double = True
+            out.append(ch)
+            i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _iter_gha_expressions(text: str) -> list[str]:
+    """Extract GitHub Actions `${{ ... }}` expressions while respecting single-quoted literals.
+
+    Prevents bypasses such as `${{ format('}} {0}', secrets) }}` where `}}` appears
+    inside a single-quoted GHA string literal. Unclosed `${{` fails closed by returning
+    the remainder of `text`.
+    """
+    exprs: list[str] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        start = text.find("${{", i)
+        if start < 0:
+            break
+        j = start + 3
+        in_single = False
+        closed = False
+        while j < n:
+            ch = text[j]
+            if in_single:
+                if ch == "'":
+                    if j + 1 < n and text[j + 1] == "'":
+                        j += 2
+                        continue
+                    in_single = False
+                j += 1
+                continue
+            if ch == "'":
+                in_single = True
+                j += 1
+                continue
+            if ch == "}" and j + 1 < n and text[j + 1] == "}":
+                exprs.append(text[start + 3 : j])
+                i = j + 2
+                closed = True
+                break
+            j += 1
+        if not closed:
+            exprs.append(text[start + 3 :])
+            break
+    return exprs
+
+
+def _strip_yaml_leading_props(s: str) -> tuple[str, int]:
+    """Strip leading indentation, sequence dashes, YAML tags (`!tag`), and anchors (`&a`).
+
+    Returns `(remainder, effective_key_column)`.
+    """
+    n = len(s)
+    i = 0
+    while i < n and s[i] == " ":
+        i += 1
+    key_col = i
+    while i < n:
+        if s[i] == "-" and (i + 1 == n or s[i + 1] in " \t"):
+            i += 1
+            while i < n and s[i] in " \t":
+                i += 1
+            key_col = i
+            continue
+        if s[i] in "!&":
+            while i < n and s[i] not in " \t,[]{}":
+                i += 1
+            while i < n and s[i] in " \t":
+                i += 1
+            continue
+        break
+    return s[i:], key_col
+
+
+def _strip_flow_leading_props(s: str) -> str:
+    """Strip leading YAML tags (`!tag`) and anchors (`&a`) inside flow collections."""
+    t = s.strip()
+    while t and t[0] in "!&":
+        j = 0
+        while j < len(t) and t[j] not in " \t\r\n,[]{}":
+            j += 1
+        t = t[j:].lstrip()
+    return t
+
+
+def _iter_flow_seq_items(flow_text: str) -> list[str] | None:
+    """Parse depth-1 items of a YAML flow sequence `[a, b, ...]`."""
+    s = flow_text.strip()
+    if not s.startswith("["):
+        return None
+    items: list[str] = []
+    bracket_depth = 0
+    brace_depth = 0
+    in_quote: str | None = None
+    expect_scalar_start = True
+    item_start = 1
+    i = 0
+    n = len(s)
+    while i < n:
+        ch = s[i]
+        if in_quote == "'":
+            if ch == "'":
+                if i + 1 < n and s[i + 1] == "'":
+                    i += 2
+                    continue
+                in_quote = None
+                expect_scalar_start = False
+            i += 1
+            continue
+        if in_quote == '"':
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                in_quote = None
+                expect_scalar_start = False
+            i += 1
+            continue
+        if ch in " \t\r\n":
+            i += 1
+            continue
+        if expect_scalar_start and ch in ("'", '"'):
+            in_quote = ch
+            expect_scalar_start = False
+            i += 1
+            continue
+        if ch == "[":
+            bracket_depth += 1
+            expect_scalar_start = True
+            i += 1
+            continue
+        if ch == "]":
+            if bracket_depth == 1 and brace_depth == 0:
+                chunk = s[item_start:i].strip()
+                if chunk:
+                    items.append(chunk)
+                return items if not s[i + 1 :].strip() else None
+            bracket_depth -= 1
+            if bracket_depth < 0:
+                return None
+            expect_scalar_start = False
+            i += 1
+            continue
+        if ch == "{":
+            brace_depth += 1
+            expect_scalar_start = True
+            i += 1
+            continue
+        if ch == "}":
+            brace_depth -= 1
+            if brace_depth < 0:
+                return None
+            expect_scalar_start = False
+            i += 1
+            continue
+        if ch == "," and bracket_depth == 1 and brace_depth == 0:
+            chunk = s[item_start:i].strip()
+            if chunk:
+                items.append(chunk)
+            item_start = i + 1
+            expect_scalar_start = True
+            i += 1
+            continue
+        if ch == ":" and (i + 1 == n or s[i + 1] in " \t\r\n,]}"):
+            expect_scalar_start = True
+            i += 1
+            continue
+        expect_scalar_start = False
+        i += 1
+    return None
+
+
+def _flow_node_has_secret_leak(flow_text: str) -> bool:
+    """Recursively check a YAML flow mapping/sequence for `secrets:` keys or `if:` referencing secrets."""
+    s = _strip_flow_leading_props(flow_text)
+    if s.startswith("{"):
+        entries = _iter_flow_map_entries(s)
+        if entries is None:
+            return True  # fail closed on malformed flow mapping
+        for raw_key, raw_val in entries:
+            key = _unquote_yaml_scalar(_decode_yaml_double_quoted_scalars(_strip_flow_leading_props(raw_key))).lower()
+            if key == "secrets":
+                return True
+            decoded_val = _decode_yaml_double_quoted_scalars(raw_val)
+            if key == "if" and _SECRET_IDENT_RE.search(decoded_val):
+                return True
+            if _flow_node_has_secret_leak(raw_val):
+                return True
+        return False
+    if s.startswith("["):
+        items = _iter_flow_seq_items(s)
+        if items is None:
+            return True  # fail closed on malformed flow sequence
+        return any(_flow_node_has_secret_leak(item) for item in items)
+    return False
+
+
+def _scan_part_inline_flow_secrets(part: list[tuple[str, str, bool, bool]]) -> bool:
+    """Find every YAML flow mapping/sequence in non-block lines and scan it recursively."""
+    non_block_text = "\n".join(
+        code for _, code, is_block, _ in part if not is_block
+    )
+    n = len(non_block_text)
+    i = 0
+    in_quote: str | None = None
+    expect_scalar_start = True
+    while i < n:
+        ch = non_block_text[i]
+        if in_quote == "'":
+            if ch == "'":
+                if i + 1 < n and non_block_text[i + 1] == "'":
+                    i += 2
+                    continue
+                in_quote = None
+                expect_scalar_start = False
+            i += 1
+            continue
+        if in_quote == '"':
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                in_quote = None
+                expect_scalar_start = False
+            i += 1
+            continue
+        # Skip GitHub Actions `${{ ... }}` expressions so their braces are not misread as YAML flow maps.
+        if non_block_text.startswith("${{", i):
+            j = i + 3
+            expr_sq = False
+            while j < n:
+                ec = non_block_text[j]
+                if expr_sq:
+                    if ec == "'":
+                        if j + 1 < n and non_block_text[j + 1] == "'":
+                            j += 2
+                            continue
+                        expr_sq = False
+                    j += 1
+                    continue
+                if ec == "'":
+                    expr_sq = True
+                    j += 1
+                    continue
+                if ec == "}" and j + 1 < n and non_block_text[j + 1] == "}":
+                    j += 2
+                    break
+                j += 1
+            i = j
+            expect_scalar_start = False
+            continue
+        if ch in " \t\r\n":
+            if ch in "\r\n":
+                expect_scalar_start = True
+            i += 1
+            continue
+        if expect_scalar_start and ch in ("'", '"'):
+            in_quote = ch
+            expect_scalar_start = False
+            i += 1
+            continue
+        if expect_scalar_start and ch in "!&":
+            while i < n and non_block_text[i] not in " \t\r\n,[]{}":
+                i += 1
+            continue
+        if expect_scalar_start and ch in "{[":
+            open_ch = ch
+            close_ch = "}" if ch == "{" else "]"
+            depth = 0
+            fq: str | None = None
+            f_expect = True
+            j = i
+            while j < n:
+                fc = non_block_text[j]
+                if fq == "'":
+                    if fc == "'":
+                        if j + 1 < n and non_block_text[j + 1] == "'":
+                            j += 2
+                            continue
+                        fq = None
+                        f_expect = False
+                    j += 1
+                    continue
+                if fq == '"':
+                    if fc == "\\" and j + 1 < n:
+                        j += 2
+                        continue
+                    if fc == '"':
+                        fq = None
+                        f_expect = False
+                    j += 1
+                    continue
+                if f_expect and fc in ("'", '"'):
+                    fq = fc
+                    f_expect = False
+                    j += 1
+                    continue
+                if fc == open_ch:
+                    depth += 1
+                    f_expect = True
+                elif fc == close_ch:
+                    depth -= 1
+                    f_expect = False
+                    if depth == 0:
+                        if _flow_node_has_secret_leak(non_block_text[i : j + 1]):
+                            return True
+                        i = j + 1
+                        expect_scalar_start = False
+                        break
+                elif fc in ":,[{":
+                    f_expect = True
+                elif fc not in " \t\r\n":
+                    f_expect = False
+                j += 1
+            else:
+                return True  # unclosed flow collection fails closed
+            continue
+        if ch == ":" and (i + 1 == n or non_block_text[i + 1] in " \t\r\n{["):
+            expect_scalar_start = True
+            i += 1
+            continue
+        if ch == "-" and expect_scalar_start and (i + 1 == n or non_block_text[i + 1] in " \t"):
+            expect_scalar_start = True
+            i += 1
+            continue
+        expect_scalar_start = False
+        i += 1
+    return False
+
+
 def check_release_workflow_isolation(release_wf: str) -> None:
     jobs, outside = _parse_workflow_jobs_with_outside_scanned(release_wf)
     if "build" not in jobs or "sign-and-notarize" not in jobs:
@@ -590,10 +1024,56 @@ def check_release_workflow_isolation(release_wf: str) -> None:
         lines for name, lines in jobs.items() if name != "sign-and-notarize"
     ]
     non_signing_code = "\n".join(code for part in non_signing_parts for _, code, _, _ in part)
-    if _SECRET_REF_RE.search(non_signing_code):
-        fail(
-            ".github/workflows/macos-release.yml must not reference secrets outside the sign-and-notarize job"
-        )
+    decoded_non_signing = _decode_yaml_double_quoted_scalars(non_signing_code)
+
+    for candidate in (non_signing_code, decoded_non_signing):
+        if _SECRET_REF_RE.search(candidate):
+            fail(
+                ".github/workflows/macos-release.yml must not reference secrets outside the sign-and-notarize job"
+            )
+        for expr in _iter_gha_expressions(candidate):
+            if _SECRET_IDENT_RE.search(expr):
+                fail(
+                    ".github/workflows/macos-release.yml must not reference secrets in expressions outside the sign-and-notarize job"
+                )
+
+    for part in non_signing_parts:
+        for idx, (_, code, is_block, started_in_quote) in enumerate(part):
+            if is_block or started_in_quote:
+                continue
+            rem, key_col = _strip_yaml_leading_props(code)
+            rem = _decode_yaml_double_quoted_scalars(rem)
+            if _YAML_SECRETS_KEY_RE.match(rem):
+                fail(
+                    ".github/workflows/macos-release.yml must not declare secrets: outside the sign-and-notarize job"
+                )
+            if_m = _YAML_IF_KEY_RE.match(rem)
+            if if_m:
+                val_lines = [if_m.group(2)]
+                j = idx + 1
+                while j < len(part):
+                    _, next_code, next_block, next_in_quote = part[j]
+                    if next_block or next_in_quote or not next_code.strip():
+                        val_lines.append(next_code)
+                        j += 1
+                        continue
+                    next_ind = len(next_code) - len(next_code.lstrip(" "))
+                    if next_ind > key_col:
+                        val_lines.append(next_code)
+                        j += 1
+                        continue
+                    break
+                joined_if = "\n".join(val_lines)
+                decoded_if = _decode_yaml_double_quoted_scalars(joined_if)
+                if _SECRET_IDENT_RE.search(joined_if) or _SECRET_IDENT_RE.search(decoded_if):
+                    fail(
+                        ".github/workflows/macos-release.yml must not reference secrets in if-conditions outside the sign-and-notarize job"
+                    )
+        if _scan_part_inline_flow_secrets(part):
+            fail(
+                ".github/workflows/macos-release.yml must not declare secrets: or reference secrets in flow collections outside the sign-and-notarize job"
+            )
+
     if not _job_has_macos_release_env(jobs["sign-and-notarize"]):
         fail(".github/workflows/macos-release.yml sign-and-notarize job must use environment: macos-release")
 
@@ -792,6 +1272,58 @@ def _find_matching_brace(text: str, open_idx: int) -> int:
     return n - 1
 
 
+def _strip_rust_strings(text: str) -> str:
+    """Replace Rust string/raw-string literal bodies with empty quotes `""` while keeping code intact."""
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    in_str = False
+    in_raw_hashes: int | None = None
+    while i < n:
+        ch = text[i]
+        nxt = text[i + 1] if i + 1 < n else ""
+        if in_str:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                in_str = False
+                out.append('"')
+            i += 1
+            continue
+        if in_raw_hashes is not None:
+            if ch == '"' and text[i + 1 : i + 1 + in_raw_hashes] == "#" * in_raw_hashes:
+                out.append('"')
+                i += 1 + in_raw_hashes
+                in_raw_hashes = None
+                continue
+            i += 1
+            continue
+        if ch == "r" and i + 1 < n and nxt in ('"', "#"):
+            j = i + 1
+            while j < n and text[j] == "#":
+                j += 1
+            if j < n and text[j] == '"':
+                in_raw_hashes = j - (i + 1)
+                out.append('"')
+                i = j + 1
+                continue
+        if ch == "'":
+            cm = _CHAR_LITERAL_RE.match(text, i)
+            if cm:
+                out.append(cm.group(0))
+                i = cm.end()
+                continue
+        if ch == '"':
+            in_str = True
+            out.append('"')
+            i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
 def check_test_source_no_live_prod(label: str, text: str) -> None:
     """Reject live totaldrop.app endpoints in any test/helper code that starts sessions.
 
@@ -844,7 +1376,7 @@ def check_test_source_no_live_prod(label: str, text: str) -> None:
             fail(f"{label}: non-test helper/constant must not contain live totaldrop.app endpoint")
         if "totaldrop_mac_session_start_" in block:
             fail(f"{label} [{name}]: must never probe live totaldrop.app in session-start test")
-        if "totaldrop_mac_validate_config_json" not in block:
+        if not _VALIDATE_CONFIG_CALL_RE.search(_strip_rust_strings(block)):
             fail(f"{label} [{name}]: live totaldrop.app fixture is only permitted in config validation tests")
 
 
@@ -1144,7 +1676,151 @@ def run_self_test() -> None:
         '  #[test]\n  fn ok_val() { totaldrop_mac_validate_config_json("wss://rendezvous.totaldrop.app"); }\n'
         '}\n',
     )
+    # String literal mentioning validate_config_json without an actual call must NOT grant exemption.
+    _expect_fail(
+        lambda: check_test_source_no_live_prod(
+            "literal.rs",
+            '#[test]\nfn s() { totaldrop_mac_session_start_receive("ws://127.0.0.1:9"); }\n'
+            '#[test]\nfn bypass() { let _ = "totaldrop_mac_validate_config_json"; let _ = "wss://rendezvous.totaldrop.app"; }\n',
+        ),
+        "validate_config_json string literal bypass",
+    )
+    # Round-4 (M-10): toJSON(secrets), format(..., secrets), uppercase SECRETS.FOO,
+    # bare if-conditions, and secrets: inherit (block & flow) must all fail.
+    _expect_fail(
+        lambda: check_release_workflow_isolation(
+            "jobs:\n  build:\n    env:\n      DUMP: ${{ toJSON(secrets) }}\n  sign-and-notarize:\n    environment: macos-release\n"
+        ),
+        "toJSON(secrets) leak",
+    )
+    _expect_fail(
+        lambda: check_release_workflow_isolation(
+            "jobs:\n  build:\n    env:\n      DUMP: ${{ format('{0}', secrets) }}\n  sign-and-notarize:\n    environment: macos-release\n"
+        ),
+        "format(..., secrets) leak",
+    )
+    _expect_fail(
+        lambda: check_release_workflow_isolation(
+            "jobs:\n  build:\n    env:\n      K: ${{ SECRETS.FOO }}\n  sign-and-notarize:\n    environment: macos-release\n"
+        ),
+        "uppercase SECRETS.FOO leak",
+    )
+    _expect_fail(
+        lambda: check_release_workflow_isolation(
+            "jobs:\n  build:\n    uses: org/repo/.github/workflows/x.yml@0000000000000000000000000000000000000000\n    secrets: inherit\n  sign-and-notarize:\n    environment: macos-release\n"
+        ),
+        "build job secrets: inherit leak",
+    )
+    _expect_fail(
+        lambda: check_release_workflow_isolation(
+            "jobs:\n  build:\n    steps: []\n  helper:\n    uses: org/repo/.github/workflows/x.yml@0000000000000000000000000000000000000000\n    secrets: inherit\n  sign-and-notarize:\n    environment: macos-release\n"
+        ),
+        "third job secrets: inherit leak",
+    )
+    _expect_fail(
+        lambda: check_release_workflow_isolation(
+            "jobs:\n  build: { uses: org/repo/.github/workflows/x.yml@0000000000000000000000000000000000000000, secrets: inherit }\n  sign-and-notarize:\n    environment: macos-release\n"
+        ),
+        "flow-style secrets: inherit leak",
+    )
+    _expect_fail(
+        lambda: check_release_workflow_isolation(
+            "jobs:\n  build:\n    if: toJSON(secrets) != '{}'\n    steps: []\n  sign-and-notarize:\n    environment: macos-release\n"
+        ),
+        "if-condition bare secrets leak",
+    )
+    # Round-5: quote-aware GHA expressions, multiline if, inline/nested flow steps,
+    # YAML tag prefixes, and double-quoted escape / line-continuation obfuscation.
+    _expect_fail(
+        lambda: check_release_workflow_isolation(
+            "jobs:\n  build:\n    env:\n      DUMP: ${{ format('}} {0}', secrets) }}\n  sign-and-notarize:\n    environment: macos-release\n"
+        ),
+        "format('}} {0}', secrets) quoted-brace bypass",
+    )
+    _expect_fail(
+        lambda: check_release_workflow_isolation(
+            "jobs:\n  build:\n    if: >-\n      toJSON(secrets) != '{}'\n    steps: []\n  sign-and-notarize:\n    environment: macos-release\n"
+        ),
+        "block-scalar multiline if secrets leak",
+    )
+    _expect_fail(
+        lambda: check_release_workflow_isolation(
+            "jobs:\n  build:\n    if:\n      toJSON(secrets) != '{}'\n    steps: []\n  sign-and-notarize:\n    environment: macos-release\n"
+        ),
+        "plain multiline if secrets leak",
+    )
+    _expect_fail(
+        lambda: check_release_workflow_isolation(
+            'jobs:\n  build:\n    if: "true &&\n      toJSON(secrets) != \'{}\'"\n    steps: []\n  sign-and-notarize:\n    environment: macos-release\n'
+        ),
+        "quoted multiline if secrets leak",
+    )
+    _expect_fail(
+        lambda: check_release_workflow_isolation(
+            'jobs:\n  build:\n    steps:\n      - { if: "toJSON(secrets) != \'{}\'", run: echo hi }\n  sign-and-notarize:\n    environment: macos-release\n'
+        ),
+        "inline flow step if secrets leak",
+    )
+    _expect_fail(
+        lambda: check_release_workflow_isolation(
+            'jobs:\n  build:\n    steps: [{ if: "toJSON(secrets) != \'{}\'", run: echo hi }]\n  sign-and-notarize:\n    environment: macos-release\n'
+        ),
+        "inline flow sequence step if secrets leak",
+    )
+    _expect_fail(
+        lambda: check_release_workflow_isolation(
+            'jobs:\n  build: { runs-on: macos-15, steps: [{ if: "toJSON(secrets) != \'{}\'", run: echo hi }] }\n  sign-and-notarize:\n    environment: macos-release\n'
+        ),
+        "flow job nested flow step if secrets leak",
+    )
+    _expect_fail(
+        lambda: check_release_workflow_isolation(
+            "jobs:\n  build:\n    uses: org/repo/.github/workflows/x.yml@0000000000000000000000000000000000000000\n    !!str secrets: inherit\n  sign-and-notarize:\n    environment: macos-release\n"
+        ),
+        "tagged !!str secrets: inherit leak",
+    )
+    _expect_fail(
+        lambda: check_release_workflow_isolation(
+            "jobs:\n  build:\n    !!str if: toJSON(secrets) != '{}'\n    steps: []\n  sign-and-notarize:\n    environment: macos-release\n"
+        ),
+        "tagged !!str if secrets leak",
+    )
+    _expect_fail(
+        lambda: check_release_workflow_isolation(
+            'jobs:\n  build:\n    env:\n      K: "${{ \\x73ecrets.FOO }}"\n  sign-and-notarize:\n    environment: macos-release\n'
+        ),
+        "double-quoted hex escape secrets leak",
+    )
+    _expect_fail(
+        lambda: check_release_workflow_isolation(
+            'jobs:\n  build:\n    env:\n      K: "${{ sec\\\n  rets.FOO }}"\n  sign-and-notarize:\n    environment: macos-release\n'
+        ),
+        "double-quoted line-continuation secrets leak",
+    )
+    _expect_fail(
+        lambda: check_release_workflow_isolation(
+            'jobs:\n  build:\n    uses: org/repo/.github/workflows/x.yml@0000000000000000000000000000000000000000\n    "\\x73ecrets": inherit\n  sign-and-notarize:\n    environment: macos-release\n'
+        ),
+        "double-quoted escaped secrets key leak",
+    )
+    _expect_fail(
+        lambda: check_release_workflow_isolation(
+            'jobs:\n  build: { "\\x69f": "toJSON(secrets) != \'{}\'", steps: [] }\n  sign-and-notarize:\n    environment: macos-release\n'
+        ),
+        "double-quoted escaped flow if key leak",
+    )
+    # Benign English prose mentioning 'secrets' in workflow input description / job name passes.
+    check_release_workflow_isolation(
+        'on:\n  workflow_dispatch:\n    inputs:\n      require_notarization:\n        description: "Fail if Apple secrets are absent"\n'
+        "jobs:\n  build:\n    name: Build Unsigned Bundles (zero secrets)\n    steps: []\n"
+        "  sign-and-notarize:\n    environment: macos-release\n"
+    )
     print("verify_static_contracts self-test OK")
+
+
+_SKIP_SECRET_SCAN_DIRS = frozenset({".git", "target", "dist", ".build"})
+_FORBIDDEN_SECRET_NAMES = frozenset({".gitleaksignore", "key.properties"})
+_FORBIDDEN_SECRET_SUFFIXES = (".jks", ".keystore", ".p12", ".pfx", ".pepk")
 
 
 def check_required_docs_and_no_secret_files() -> None:
@@ -1157,9 +1833,15 @@ def check_required_docs_and_no_secret_files() -> None:
         if not (REPO_ROOT / rel).is_file():
             fail(f"missing required governance/release file: {rel}")
 
-    for forbidden in (".gitleaksignore", "key.properties"):
-        if (REPO_ROOT / forbidden).exists():
-            fail(f"forbidden file present in repository: {forbidden}")
+    import os
+
+    for dirpath, dirnames, filenames in os.walk(REPO_ROOT):
+        dirnames[:] = [d for d in dirnames if d not in _SKIP_SECRET_SCAN_DIRS]
+        for fname in filenames:
+            lower = fname.lower()
+            if lower in _FORBIDDEN_SECRET_NAMES or lower.endswith(_FORBIDDEN_SECRET_SUFFIXES):
+                rel_path = (Path(dirpath) / fname).relative_to(REPO_ROOT)
+                fail(f"forbidden secret/signing file present in repository: {rel_path}")
 
 
 def main() -> int:
