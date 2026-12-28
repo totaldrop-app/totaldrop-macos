@@ -289,11 +289,29 @@ final class MockSessionBridge: MacBridgeProtocol, @unchecked Sendable {
     }
 
     var destroyPollRemaining: [UInt64: Int] = [:]
+    var destroyPollReturnOverride: [UInt64: Int32] = [:]
     var pollDestroyForceFlags: [Bool] = []
+
+    func setDestroyPollOverride(_ rc: Int32?, for handle: UInt64) {
+        lock.withLock {
+            if let rc {
+                destroyPollReturnOverride[handle] = rc
+            } else {
+                destroyPollReturnOverride.removeValue(forKey: handle)
+            }
+        }
+    }
+
+    func pollDestroyCount() -> Int {
+        lock.withLock { pollDestroyForceFlags.count }
+    }
 
     func pollDestroySession(handle: UInt64, forceAbort: Bool) -> Int32 {
         lock.withLock {
             pollDestroyForceFlags.append(forceAbort)
+            if let overrideRC = destroyPollReturnOverride[handle] {
+                return overrideRC
+            }
             let rem = destroyPollRemaining[handle] ?? 0
             if rem > 0 {
                 destroyPollRemaining[handle] = rem - 1
@@ -1081,6 +1099,170 @@ struct LinkAndShareTests {
         #expect(mock.pollDestroyForceFlags.first == false)
         #expect(mock.pollDestroyForceFlags.contains(true))
         #expect(mock.pollDestroyForceFlags.count == 6)
+    }
+
+    @Test("SecurityScopeTracker keeps active session files pinned until pollDestroySession returns 1")
+    @MainActor
+    func securityScopesReleaseOnlyAfterDestroyAck() async throws {
+        final class ScopeRecorder: @unchecked Sendable {
+            private let lock = NSLock()
+            var started: [String] = []
+            var stopped: [String] = []
+
+            func start(_ url: URL) -> Bool {
+                lock.withLock {
+                    started.append(url.standardizedFileURL.path)
+                    return true
+                }
+            }
+
+            func stop(_ url: URL) {
+                lock.withLock {
+                    stopped.append(url.standardizedFileURL.path)
+                }
+            }
+
+            func stoppedPaths() -> [String] {
+                lock.withLock { stopped }
+            }
+        }
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("totaldrop-scope-pin-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let fileURL = tempDir.appendingPathComponent("payload.txt")
+        try Data("hello".utf8).write(to: fileURL)
+        let stdPath = fileURL.standardizedFileURL.path
+
+        // 1. Overlapping multi-session pin keeps access alive until both sessions unpin.
+        let overlapRecorder = ScopeRecorder()
+        let overlapTracker = SecurityScopeTracker(
+            startAccess: { overlapRecorder.start($0) },
+            stopAccess: { overlapRecorder.stop($0) }
+        )
+        overlapTracker.acquire(fileURL)
+        overlapTracker.pin(session: 1, paths: [stdPath])
+        overlapTracker.pin(session: 2, paths: [stdPath])
+        overlapTracker.releaseAll()
+        #expect(overlapRecorder.stoppedPaths().isEmpty)
+        overlapTracker.unpin(session: 1)
+        #expect(overlapRecorder.stoppedPaths().isEmpty)
+        overlapTracker.unpin(session: 2)
+        #expect(overlapRecorder.stoppedPaths() == [stdPath])
+
+        let store = makeIsolatedStore()
+        defer { store.resetAll() }
+
+        // 2. stopActiveTransfer does not release on clearSelectedFiles while pollDestroySession == 0,
+        //    then releases once pollDestroySession returns 1.
+        let recorder = ScopeRecorder()
+        let tracker = SecurityScopeTracker(
+            startAccess: { recorder.start($0) },
+            stopAccess: { recorder.stop($0) }
+        )
+        let bridge = MockSessionBridge()
+        bridge.setDestroyPollOverride(0, for: 100)
+        let model = MacAppModel(
+            bridge: bridge,
+            settingsStore: store,
+            notificationService: MacNotificationService(bridge: bridge, isAppBundleRuntime: false),
+            isAppForegroundProvider: { true },
+            preferredLanguages: ["en-US"],
+            numericLocale: "en_US",
+            stopNoticeGraceDuration: .milliseconds(30),
+            securityScopes: tracker
+        )
+        model.addSharedFileURLs([fileURL], verifyOnDisk: true, securityScoped: true)
+        model.beginSend()
+        #expect(tracker.isPinned(session: 100))
+
+        model.stopActiveTransfer()
+        model.clearSelectedFiles()
+        let pollWaitDeadline = ContinuousClock.now + .milliseconds(800)
+        while bridge.pollDestroyCount() == 0 && ContinuousClock.now < pollWaitDeadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(bridge.pollDestroyCount() > 0)
+        #expect(recorder.stoppedPaths().isEmpty)
+
+        bridge.setDestroyPollOverride(1, for: 100)
+        await model.awaitPendingTeardowns()
+        #expect(!tracker.isPinned(session: 100))
+        #expect(recorder.stoppedPaths() == [stdPath])
+
+        // 3. Non-1 terminal pollDestroySession result (e.g. -1) does NOT prematurely unpin.
+        let errRecorder = ScopeRecorder()
+        let errTracker = SecurityScopeTracker(
+            startAccess: { errRecorder.start($0) },
+            stopAccess: { errRecorder.stop($0) }
+        )
+        let errBridge = MockSessionBridge()
+        errBridge.setDestroyPollOverride(-1, for: 100)
+        let errModel = MacAppModel(
+            bridge: errBridge,
+            settingsStore: store,
+            notificationService: MacNotificationService(bridge: errBridge, isAppBundleRuntime: false),
+            isAppForegroundProvider: { true },
+            preferredLanguages: ["en-US"],
+            numericLocale: "en_US",
+            stopNoticeGraceDuration: .milliseconds(25),
+            securityScopes: errTracker
+        )
+        errModel.addSharedFileURLs([fileURL], verifyOnDisk: true, securityScoped: true)
+        errModel.beginSend()
+        errModel.stopActiveTransfer()
+        errModel.clearSelectedFiles()
+        await errModel.awaitPendingTeardowns()
+        #expect(errTracker.isPinned(session: 100))
+        #expect(errRecorder.stoppedPaths().isEmpty)
+
+        // 4. finishSession path also waits for pollDestroySession == 1 before releasing.
+        let finRecorder = ScopeRecorder()
+        let finTracker = SecurityScopeTracker(
+            startAccess: { finRecorder.start($0) },
+            stopAccess: { finRecorder.stop($0) }
+        )
+        let finBridge = MockSessionBridge()
+        finBridge.setDestroyPollOverride(0, for: 100)
+        let finModel = MacAppModel(
+            bridge: finBridge,
+            settingsStore: store,
+            notificationService: MacNotificationService(bridge: finBridge, isAppBundleRuntime: false),
+            isAppForegroundProvider: { true },
+            preferredLanguages: ["en-US"],
+            numericLocale: "en_US",
+            stopNoticeGraceDuration: .milliseconds(25),
+            securityScopes: finTracker
+        )
+        finModel.addSharedFileURLs([fileURL], verifyOnDisk: true, securityScoped: true)
+        finModel.beginSend()
+        finModel.applySessionEvent(
+            .done(
+                filesOk: 1,
+                filesFailed: 0,
+                bytes: 5,
+                formattedBytes: "5 B",
+                summaryText: "Sent",
+                isText: false,
+                savedTo: nil,
+                placed: [],
+                receivedText: nil,
+                sanitizedText: nil,
+                textShortened: false,
+                textHadHiddenControls: false
+            )
+        )
+        finModel.clearSelectedFiles()
+        let finWaitDeadline = ContinuousClock.now + .milliseconds(800)
+        while finBridge.pollDestroyCount() == 0 && ContinuousClock.now < finWaitDeadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(finBridge.pollDestroyCount() > 0)
+        #expect(finRecorder.stoppedPaths().isEmpty)
+        finBridge.setDestroyPollOverride(1, for: 100)
+        await finModel.awaitPendingTeardowns()
+        #expect(finRecorder.stoppedPaths() == [stdPath])
     }
 
     @Test("Default relay URL matches core /v0/relay path")
