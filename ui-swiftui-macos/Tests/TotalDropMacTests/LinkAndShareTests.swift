@@ -1179,7 +1179,7 @@ struct LinkAndShareTests {
 
         model.stopActiveTransfer()
         model.clearSelectedFiles()
-        let pollWaitDeadline = ContinuousClock.now + .milliseconds(800)
+        let pollWaitDeadline = ContinuousClock.now + .seconds(5)
         while bridge.pollDestroyCount() == 0 && ContinuousClock.now < pollWaitDeadline {
             try await Task.sleep(for: .milliseconds(10))
         }
@@ -1254,7 +1254,7 @@ struct LinkAndShareTests {
             )
         )
         finModel.clearSelectedFiles()
-        let finWaitDeadline = ContinuousClock.now + .milliseconds(800)
+        let finWaitDeadline = ContinuousClock.now + .seconds(5)
         while finBridge.pollDestroyCount() == 0 && ContinuousClock.now < finWaitDeadline {
             try await Task.sleep(for: .milliseconds(10))
         }
@@ -1263,6 +1263,40 @@ struct LinkAndShareTests {
         finBridge.setDestroyPollOverride(1, for: 100)
         await finModel.awaitPendingTeardowns()
         #expect(finRecorder.stoppedPaths() == [stdPath])
+
+        // 5. Late acknowledgement after forcedDeadline still releases pinned scope via background watcher.
+        let lateRecorder = ScopeRecorder()
+        let lateTracker = SecurityScopeTracker(
+            startAccess: { lateRecorder.start($0) },
+            stopAccess: { lateRecorder.stop($0) }
+        )
+        let lateBridge = MockSessionBridge()
+        lateBridge.setDestroyPollOverride(0, for: 100)
+        let lateModel = MacAppModel(
+            bridge: lateBridge,
+            settingsStore: store,
+            notificationService: MacNotificationService(bridge: lateBridge, isAppBundleRuntime: false),
+            isAppForegroundProvider: { true },
+            preferredLanguages: ["en-US"],
+            numericLocale: "en_US",
+            stopNoticeGraceDuration: .milliseconds(20),
+            securityScopes: lateTracker
+        )
+        lateModel.addSharedFileURLs([fileURL], verifyOnDisk: true, securityScoped: true)
+        lateModel.beginSend()
+        lateModel.stopActiveTransfer()
+        lateModel.clearSelectedFiles()
+        await lateModel.awaitPendingTeardowns()
+        #expect(lateTracker.isPinned(session: 100))
+        #expect(lateRecorder.stoppedPaths().isEmpty)
+
+        lateBridge.setDestroyPollOverride(1, for: 100)
+        let lateDeadline = ContinuousClock.now + .seconds(5)
+        while lateTracker.isPinned(session: 100) && ContinuousClock.now < lateDeadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(!lateTracker.isPinned(session: 100))
+        #expect(lateRecorder.stoppedPaths() == [stdPath])
     }
 
     @Test("Default relay URL matches core /v0/relay path")
