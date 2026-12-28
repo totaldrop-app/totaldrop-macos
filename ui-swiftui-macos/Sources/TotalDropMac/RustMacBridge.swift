@@ -793,6 +793,9 @@ public struct LiveRustMacBridge: MacBridgeProtocol, Sendable {
         preferredLanguages: [String],
         numericLocale: String?
     ) -> RustHandleURLResult? {
+        guard !Self.containsInteriorNul(rawURL), !Self.containsInteriorNul(activity) else {
+            return nil
+        }
         let langsJSON = encodeJSONString(preferredLanguages) ?? "[\"en\"]"
         let raw = rawURL.withCString { urlPtr in
             activity.withCString { actPtr in
@@ -809,6 +812,7 @@ public struct LiveRustMacBridge: MacBridgeProtocol, Sendable {
     }
 
     public func extractClipboardCode(_ rawText: String) -> RustExtractedCode? {
+        guard !Self.containsInteriorNul(rawText) else { return nil }
         let raw = rawText.withCString { ptr in
             takeRustString(totaldrop_mac_extract_clipboard_code_json(ptr))
         }
@@ -822,6 +826,7 @@ public struct LiveRustMacBridge: MacBridgeProtocol, Sendable {
         preferredLanguages: [String],
         numericLocale: String?
     ) -> RustFinderBatch? {
+        guard !Self.containsInteriorNul(activity) else { return nil }
         guard let urlsJSON = encodeJSONString(urls) else { return nil }
         let langsJSON = encodeJSONString(preferredLanguages) ?? "[\"en\"]"
         let raw = urlsJSON.withCString { urlsPtr in
@@ -845,6 +850,7 @@ public struct LiveRustMacBridge: MacBridgeProtocol, Sendable {
     }
 
     public func sanitizeFilename(_ rawName: String) -> RustSanitizedFilename? {
+        guard !Self.containsInteriorNul(rawName) else { return nil }
         let raw = rawName.withCString { ptr in
             takeRustString(totaldrop_mac_sanitize_filename_json(ptr))
         }
@@ -852,6 +858,7 @@ public struct LiveRustMacBridge: MacBridgeProtocol, Sendable {
     }
 
     public func sanitizeText(_ rawText: String) -> RustSanitizedText? {
+        guard !Self.containsInteriorNul(rawText) else { return nil }
         let raw = rawText.withCString { ptr in
             takeRustString(totaldrop_mac_sanitize_text_json(ptr))
         }
@@ -916,6 +923,7 @@ public struct LiveRustMacBridge: MacBridgeProtocol, Sendable {
         preferredLanguages: [String],
         numericLocale: String?
     ) -> RustDestinationValidation? {
+        guard !Self.containsInteriorNul(destPath) else { return nil }
         let langsJSON = encodeJSONString(preferredLanguages) ?? "[\"en\"]"
         let raw = destPath.withCString { pathPtr in
             langsJSON.withCString { langsPtr in
@@ -967,6 +975,9 @@ public struct LiveRustMacBridge: MacBridgeProtocol, Sendable {
         url: String?,
         nowUnixSecs: UInt64
     ) -> RustEncodedHandoff? {
+        guard !Self.containsInteriorNul(kind), !(url.map(Self.containsInteriorNul) ?? false) else {
+            return nil
+        }
         let itemsJSON = items.isEmpty ? nil : encodeJSONString(items)
         let textBytes = text.map { Array($0.utf8) } ?? []
         let raw = kind.withCString { kindPtr in
@@ -1012,6 +1023,9 @@ public struct LiveRustMacBridge: MacBridgeProtocol, Sendable {
         preferredLanguages: [String],
         numericLocale: String?
     ) -> RustIngestedHandoff? {
+        guard !Self.containsInteriorNul(envelopeJson), !Self.containsInteriorNul(activity) else {
+            return nil
+        }
         let langsJSON = encodeJSONString(preferredLanguages) ?? "[\"en\"]"
         let raw = envelopeJson.withCString { envPtr in
             activity.withCString { actPtr in
@@ -1045,6 +1059,12 @@ public struct LiveRustMacBridge: MacBridgeProtocol, Sendable {
         preferredLanguages: [String],
         numericLocale: String?
     ) -> RustNotificationPlan? {
+        guard !Self.containsInteriorNul(eventKind),
+              !(headline.map(Self.containsInteriorNul) ?? false),
+              !(summary.map(Self.containsInteriorNul) ?? false)
+        else {
+            return nil
+        }
         let langsJSON = encodeJSONString(preferredLanguages) ?? "[\"en\"]"
         let raw = eventKind.withCString { kindPtr in
             withOptionalCString(headline) { headPtr in
@@ -1077,6 +1097,7 @@ public struct LiveRustMacBridge: MacBridgeProtocol, Sendable {
         preferredLanguages: [String],
         numericLocale: String?
     ) -> RustLifecyclePolicy? {
+        guard !Self.containsInteriorNul(phase) else { return nil }
         let langsJSON = encodeJSONString(preferredLanguages) ?? "[\"en\"]"
         let raw = phase.withCString { phasePtr in
             langsJSON.withCString { langsPtr in
@@ -1146,6 +1167,7 @@ public struct LiveRustMacBridge: MacBridgeProtocol, Sendable {
         preferredLanguages: [String],
         numericLocale: String?
     ) -> UInt64 {
+        guard !Self.containsInteriorNul(codeOrLink) else { return 0 }
         let cfgJSON = encodeJSONString(config)
         let langsJSON = encodeJSONString(preferredLanguages) ?? "[\"en\"]"
         return codeOrLink.withCString { codePtr in
@@ -1160,7 +1182,10 @@ public struct LiveRustMacBridge: MacBridgeProtocol, Sendable {
     }
 
     public func acceptOffer(handle: UInt64, destDir: String?) -> Int32 {
-        withOptionalCString(destDir) { dirPtr in
+        if let destDir, Self.containsInteriorNul(destDir) {
+            return -5 // FFI_ERR_INVALID_ARG
+        }
+        return withOptionalCString(destDir) { dirPtr in
             totaldrop_mac_session_accept_offer(handle, dirPtr)
         }
     }
@@ -1235,8 +1260,12 @@ public struct LiveRustMacBridge: MacBridgeProtocol, Sendable {
         return String(cString: ptr)
     }
 
+    private static func containsInteriorNul(_ value: String) -> Bool {
+        value.utf8.contains(0)
+    }
+
     private func withOptionalCString<R>(_ value: String?, _ body: (UnsafePointer<CChar>?) -> R) -> R {
-        guard let value else {
+        guard let value, !Self.containsInteriorNul(value) else {
             return body(nil)
         }
         return value.withCString { ptr in

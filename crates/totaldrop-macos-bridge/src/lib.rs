@@ -409,7 +409,9 @@ fn inspect_readable_path(path: &Path) -> Option<(bool, u64)> {
             return None;
         }
         if fd_meta.is_dir() {
-            let _iter = std::fs::read_dir(path).ok()?;
+            // `opts.read(true)` with `O_NOFOLLOW | O_NONBLOCK` already enforces
+            // directory read permission (`O_RDONLY`) on the pinned inode without
+            // re-resolving `path` via `read_dir(path)`.
             Some((true, 0))
         } else if fd_meta.is_file() {
             Some((false, fd_meta.len()))
@@ -2033,5 +2035,39 @@ mod tests {
         tokio::time::timeout(std::time::Duration::from_secs(2), stop.wait_cleanup())
             .await
             .expect("wait_cleanup must finish promptly after stopped scan");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn finder_batch_rejects_unreadable_directory_without_racy_read_dir() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "totaldrop-mac-unreadable-dir-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let locked = dir.join("locked");
+        std::fs::create_dir_all(&locked).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o111)).unwrap();
+
+        let url = format!("file://{}", locked.display());
+        let dac_enforced = std::fs::File::open(&locked).is_err();
+        let bundle =
+            MacLocalizationBundle::from_macos_preferences(&["en-US".to_owned()], Some("en_US"));
+        let res = validate_finder_file_urls(&[url], WindowActivity::Idle, true, &bundle);
+
+        // Restore permissions before cleanup even if assertions fail.
+        let _ = std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Skip permission assertion if running as root (UID 0 bypasses DAC read bits).
+        if dac_enforced {
+            assert!(res.accepted.is_empty());
+            assert_eq!(res.skipped.len(), 1);
+            assert_eq!(res.skipped[0].1, FinderSkipReason::UnreadableOnDisk);
+        }
     }
 }
