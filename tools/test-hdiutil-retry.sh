@@ -30,6 +30,9 @@ trap cleanup_tmp_base EXIT
 trap 'cleanup_tmp_base; exit 130' INT
 trap 'cleanup_tmp_base; exit 143' TERM
 
+# Isolate mocks from any inherited Developer ID signing identities.
+unset APPLE_DEVELOPER_ID_APPLICATION APPLE_DEVELOPER_ID_INSTALLER
+
 # 1. Verify all three create_dmg_with_retry helpers stay byte-for-byte identical.
 python3 - "${SCRIPTS[@]}" <<'PY'
 import re
@@ -39,7 +42,7 @@ from pathlib import Path
 helpers = []
 pattern = re.compile(r"^create_dmg_with_retry\(\) \{.*?\n\}", re.M | re.S)
 for arg in sys.argv[1:]:
-    text = Path(arg).read_text(encoding="utf-8")
+    text = Path(arg).read_bytes().decode("utf-8")
     matches = pattern.findall(text)
     if len(matches) != 1:
         raise SystemExit(f"expected 1 create_dmg_with_retry in {arg}, found {len(matches)}")

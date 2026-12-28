@@ -95,7 +95,7 @@ create_dmg_with_retry() {
       delay_seconds=$((delay_seconds * 2))
       continue
     fi
-    rm -f "${dmg_path}"
+    rm -f "${dmg_path}" || true
     rm -f "${HDIUTIL_LOG_FILE}"
     HDIUTIL_LOG_FILE=""
     return "${rc}"
