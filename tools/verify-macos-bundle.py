@@ -26,6 +26,7 @@ import argparse
 import hashlib
 import json
 import plistlib
+import re
 import shutil
 import struct
 import subprocess
@@ -229,6 +230,7 @@ def verify_bundle(
     expected_build: str,
     expected_arch: str | None = None,
     check_native: bool = False,
+    require_developer_id: bool = False,
 ) -> None:
     contents = app_bundle / "Contents"
     info_plist_path = contents / "Info.plist"
@@ -403,6 +405,73 @@ def verify_bundle(
             required_true_entitlements=frozenset({"com.apple.security.app-sandbox"}),
         )
 
+        if require_developer_id:
+            # `macos-release.yml` notarizes and staples the outer `.dmg` and `.pkg` installers
+            # (never the raw `.app` bundle), so `.app` verifies Developer ID + Hardened Runtime here
+            # while `spctl` and `xcrun stapler validate` run in `verify_dmg` / `verify_pkg`.
+            verify_developer_id_codesign(ext_root, "FinderShareExtension.appex", require_runtime=True)
+            verify_developer_id_codesign(app_bundle, "TotalDrop.app", require_runtime=True)
+
+
+def verify_developer_id_codesign_output(
+    output: str,
+    label: str,
+    *,
+    require_runtime: bool = True,
+) -> None:
+    """Validate `codesign -dv --verbose=4` output for leaf Developer ID Application + Hardened Runtime."""
+    authorities = [
+        line.split("=", 1)[1].strip()
+        for line in output.splitlines()
+        if line.startswith("Authority=")
+    ]
+    if not authorities or not authorities[0].startswith("Developer ID Application:"):
+        raise ValueError(
+            f"{label}: expected leaf Developer ID Application signing authority, got {authorities!r}"
+        )
+    if require_runtime:
+        has_runtime = False
+        for line in output.splitlines():
+            if not line.startswith("CodeDirectory "):
+                continue
+            match = re.search(r"\bflags=0x[0-9a-fA-F]+\(([^)]*)\)", line)
+            if match:
+                flags = {flag.strip() for flag in match.group(1).split(",") if flag.strip()}
+                if "runtime" in flags:
+                    has_runtime = True
+                    break
+        if not has_runtime:
+            raise ValueError(f"{label}: missing Hardened Runtime flag (runtime) in CodeDirectory")
+
+
+def verify_developer_id_pkgutil_output(output: str, label: str) -> None:
+    """Validate `pkgutil --check-signature` output for Apple distribution status and leaf Developer ID Installer."""
+    if "Status: signed by a developer certificate issued by Apple for distribution" not in output:
+        raise ValueError(f"{label}: pkgutil missing Apple distribution signature status")
+    if not re.search(r"(?m)^\s*1\.\s+Developer ID Installer:", output):
+        raise ValueError(f"{label}: pkgutil missing leaf '1. Developer ID Installer:' authority")
+
+
+def verify_developer_id_codesign(
+    target: Path,
+    label: str,
+    *,
+    require_runtime: bool = True,
+) -> None:
+    proc = subprocess.run(
+        ["codesign", "-dv", "--verbose=4", str(target)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise ValueError(f"{label}: codesign -dv failed (rc={proc.returncode}): {proc.stderr.strip()}")
+    verify_developer_id_codesign_output(
+        proc.stdout + "\n" + proc.stderr,
+        label,
+        require_runtime=require_runtime,
+    )
+
 
 def parse_otool_dependencies(otool_output: str) -> list[str]:
     """Extract dylib paths from single-arch or universal (fat) `otool -L` output."""
@@ -433,12 +502,37 @@ def verify_sha256_entry(file_path: Path, sums_path: Path | None) -> None:
         raise ValueError(f"SHA256SUMS missing entry for {file_path.name}")
 
 
-def verify_dmg(dmg_path: Path, sums_path: Path | None, check_native: bool = False) -> None:
+def verify_dmg(
+    dmg_path: Path,
+    sums_path: Path | None,
+    check_native: bool = False,
+    require_developer_id: bool = False,
+) -> None:
     if not dmg_path.is_file() or dmg_path.stat().st_size == 0:
         raise ValueError(f"missing or empty DMG: {dmg_path}")
     verify_sha256_entry(dmg_path, sums_path)
     if check_native and shutil.which("hdiutil"):
         subprocess.run(["hdiutil", "verify", str(dmg_path)], check=True, stdout=subprocess.DEVNULL)
+    if require_developer_id:
+        subprocess.run(
+            ["codesign", "--verify", "--strict", "--verbose=2", str(dmg_path)],
+            check=True,
+        )
+        verify_developer_id_codesign(dmg_path, dmg_path.name, require_runtime=False)
+        subprocess.run(
+            [
+                "spctl",
+                "--assess",
+                "--type",
+                "open",
+                "--context",
+                "context:primary-signature",
+                "--verbose=4",
+                str(dmg_path),
+            ],
+            check=True,
+        )
+        subprocess.run(["xcrun", "stapler", "validate", str(dmg_path)], check=True)
 
 
 def _parse_safe_xml(xml_text: str, label: str) -> ET.Element:
@@ -544,6 +638,7 @@ def verify_pkg(
     sums_path: Path | None,
     check_native: bool = False,
     expected_arch: str | None = None,
+    require_developer_id: bool = False,
 ) -> None:
     if not pkg_path.is_file() or pkg_path.stat().st_size < 4:
         raise ValueError(f"missing or empty PKG: {pkg_path}")
@@ -593,6 +688,17 @@ def verify_pkg(
                 if info_path.is_symlink() or not info_path.is_file() or not info_path.resolve().is_relative_to(extract_dir):
                     raise ValueError(f"{pkg_path}: extracted {entry} is not a confined regular file")
                 verify_pkg_component_package_info(info_path.read_text(encoding="utf-8"))
+    if require_developer_id:
+        sig_out = subprocess.check_output(
+            ["pkgutil", "--check-signature", str(pkg_path)],
+            text=True,
+        )
+        verify_developer_id_pkgutil_output(sig_out, pkg_path.name)
+        subprocess.run(
+            ["spctl", "--assess", "--type", "install", "--verbose=4", str(pkg_path)],
+            check=True,
+        )
+        subprocess.run(["xcrun", "stapler", "validate", str(pkg_path)], check=True)
 
 
 def run_self_test() -> None:
@@ -1016,6 +1122,147 @@ def run_self_test() -> None:
             os.environ["PATH"] = old_path
             for k in ("FAKE_XAR_TOC", "FAKE_XAR_DIST", "FAKE_XAR_PKGINFO"):
                 os.environ.pop(k, None)
+        # Positive & negative tests for Developer ID Application + Hardened Runtime parsing.
+        valid_dev_id = (
+            "Executable=/tmp/TotalDrop.app/Contents/MacOS/TotalDropMac\n"
+            "CodeDirectory v=20500 size=1024 flags=0x10000(runtime) hashes=24+7 location=embedded\n"
+            "Authority=Developer ID Application: Example Org (TEAMID1234)\n"
+            "Authority=Developer ID Certification Authority\n"
+            "Authority=Apple Root CA\n"
+        )
+        verify_developer_id_codesign_output(valid_dev_id, "TotalDrop.app", require_runtime=True)
+
+        multi_flag_dev_id = valid_dev_id.replace(
+            "flags=0x10000(runtime)",
+            "flags=0x10200(runtime,library-validation)",
+        )
+        verify_developer_id_codesign_output(multi_flag_dev_id, "TotalDrop.app", require_runtime=True)
+
+        non_leaf_dev_id = (
+            "Executable=/tmp/TotalDrop.app/Contents/MacOS/TotalDropMac\n"
+            "CodeDirectory v=20500 size=1024 flags=0x10000(runtime) hashes=24+7 location=embedded\n"
+            "Authority=Apple Development: Someone (TEAMID1234)\n"
+            "Authority=Developer ID Application: Example Org (TEAMID1234)\n"
+            "Authority=Apple Root CA\n"
+        )
+        for bad_label, bad_out in (
+            ("non-leaf Developer ID Application", non_leaf_dev_id),
+            (
+                "Developer ID Installer",
+                valid_dev_id.replace("Developer ID Application:", "Developer ID Installer:"),
+            ),
+            (
+                "Apple Development",
+                valid_dev_id.replace("Developer ID Application:", "Apple Development:"),
+            ),
+        ):
+            try:
+                verify_developer_id_codesign_output(bad_out, "TotalDrop.app", require_runtime=True)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError(f"expected {bad_label} output to fail")
+
+        no_runtime = valid_dev_id.replace("flags=0x10000(runtime)", "flags=0x0(none)")
+        verify_developer_id_codesign_output(no_runtime, "TotalDrop.dmg", require_runtime=False)
+        try:
+            verify_developer_id_codesign_output(no_runtime, "TotalDrop.app", require_runtime=True)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("expected missing (runtime) flag to fail when require_runtime=True")
+
+        adhoc_output = (
+            "Executable=/tmp/TotalDrop.app/Contents/MacOS/TotalDropMac\n"
+            "CodeDirectory v=20400 size=512 flags=0x2(adhoc) hashes=10+3 location=embedded\n"
+            "Signature=adhoc\n"
+        )
+        try:
+            verify_developer_id_codesign_output(adhoc_output, "TotalDrop.app", require_runtime=True)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("expected ad-hoc signature without Developer ID Application to fail")
+
+        # Positive & negative tests for pkgutil --check-signature parsing.
+        valid_pkgutil = (
+            "Package \"TotalDrop-0.3.0-beta.6-arm64.pkg\":\n"
+            "   Status: signed by a developer certificate issued by Apple for distribution\n"
+            "   Certificate Chain:\n"
+            "    1. Developer ID Installer: Example Org (TEAMID1234)\n"
+            "    2. Developer ID Certification Authority\n"
+            "    3. Apple Root CA\n"
+        )
+        verify_developer_id_pkgutil_output(valid_pkgutil, valid_pkg.name)
+        for bad_pkgutil_label, bad_pkgutil_out in (
+            ("missing distribution status", valid_pkgutil.replace("for distribution", "for development")),
+            (
+                "non-leaf installer cert",
+                valid_pkgutil.replace(
+                    "    1. Developer ID Installer: Example Org (TEAMID1234)\n",
+                    "    1. Evil Cert (Developer ID Installer: Fake)\n    2. Developer ID Installer: Example Org\n",
+                ),
+            ),
+        ):
+            try:
+                verify_developer_id_pkgutil_output(bad_pkgutil_out, valid_pkg.name)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError(f"expected pkgutil output with {bad_pkgutil_label} to fail")
+
+        # Exercise verify_dmg and verify_pkg require_developer_id=True paths using synthetic PATH shims.
+        shim_dir = tmp_path / "devid-shims"
+        shim_dir.mkdir()
+        valid_dmg = tmp_path / "TotalDrop-0.3.0-beta.6-arm64.dmg"
+        valid_dmg.write_bytes(b"synthetic-dmg-bytes")
+        dmg_sums = tmp_path / "SHA256SUMS.dmg"
+        dmg_sums.write_text(
+            f"{hashlib.sha256(valid_dmg.read_bytes()).hexdigest()}  {valid_dmg.name}\n",
+            encoding="utf-8",
+        )
+        shim_scripts = {
+            "codesign": (
+                "#!/bin/sh\n"
+                "if [ \"$1\" = \"-dv\" ]; then\n"
+                "  printf 'Authority=Developer ID Application: Example Org (TEAMID1234)\\n' >&2\n"
+                "fi\n"
+                "exit 0\n"
+            ),
+            "spctl": "#!/bin/sh\nexit 0\n",
+            "xcrun": "#!/bin/sh\nexit 0\n",
+            "hdiutil": "#!/bin/sh\nexit 0\n",
+            "xar": "#!/bin/sh\nprintf 'Distribution\\nTotalDrop-component.pkg\\n'\nexit 0\n",
+            "pkgutil": (
+                "#!/bin/sh\n"
+                "printf '   Status: signed by a developer certificate issued by Apple for distribution\\n'\n"
+                "printf '    1. Developer ID Installer: Example Org (TEAMID1234)\\n'\n"
+                "exit 0\n"
+            ),
+        }
+        for name, body in shim_scripts.items():
+            shim = shim_dir / name
+            shim.write_text(body, encoding="utf-8")
+            shim.chmod(0o755)
+        old_path = os.environ.get("PATH", "")
+        os.environ["PATH"] = f"{shim_dir}:{old_path}"
+        try:
+            verify_dmg(valid_dmg, dmg_sums, check_native=True, require_developer_id=True)
+            verify_pkg(valid_pkg, sums, check_native=True, require_developer_id=True)
+        finally:
+            os.environ["PATH"] = old_path
+
+        # Negative CLI test: --require-developer-id without --check-native must fail.
+        cli_proc = subprocess.run(
+            [sys.executable, str(Path(__file__).resolve()), "--dmg", str(valid_dmg), "--require-developer-id"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if cli_proc.returncode == 0 or "--require-developer-id requires --check-native" not in cli_proc.stderr:
+            raise AssertionError(
+                f"expected --require-developer-id without --check-native to fail, rc={cli_proc.returncode} err={cli_proc.stderr!r}"
+            )
 
 
 def main() -> int:
@@ -1026,6 +1273,11 @@ def main() -> int:
     parser.add_argument("--build-number", default="6")
     parser.add_argument("--arch", choices=("arm64", "x86_64", "universal"), default=None)
     parser.add_argument("--check-native", action="store_true", help="Run macOS lipo, otool, hdiutil, xar, and codesign checks")
+    parser.add_argument(
+        "--require-developer-id",
+        action="store_true",
+        help="Require Developer ID Application/Installer signatures, Hardened Runtime, Gatekeeper spctl, and stapled notarization (requires --check-native)",
+    )
     parser.add_argument("--dmg", type=Path, default=None, help="Optional .dmg path to verify")
     parser.add_argument("--pkg", type=Path, default=None, help="Optional .pkg path to verify")
     parser.add_argument("--sha256sums", type=Path, default=None, help="Optional SHA256SUMS file")
@@ -1038,6 +1290,8 @@ def main() -> int:
 
     if not args.app and not args.dmg and not args.pkg:
         parser.error("at least one of --app, --dmg, --pkg, or --self-test is required")
+    if args.require_developer_id and not args.check_native:
+        parser.error("--require-developer-id requires --check-native")
 
     if args.app is not None:
         verify_bundle(
@@ -1046,15 +1300,22 @@ def main() -> int:
             expected_build=args.build_number,
             expected_arch=args.arch,
             check_native=args.check_native,
+            require_developer_id=args.require_developer_id,
         )
     if args.dmg is not None:
-        verify_dmg(args.dmg, args.sha256sums, check_native=args.check_native)
+        verify_dmg(
+            args.dmg,
+            args.sha256sums,
+            check_native=args.check_native,
+            require_developer_id=args.require_developer_id,
+        )
     if args.pkg is not None:
         verify_pkg(
             args.pkg,
             args.sha256sums,
             check_native=args.check_native,
             expected_arch=args.arch,
+            require_developer_id=args.require_developer_id,
         )
 
     target = args.app or args.pkg or args.dmg

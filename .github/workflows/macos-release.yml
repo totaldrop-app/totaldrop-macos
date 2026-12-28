@@ -31,7 +31,7 @@ permissions:
 
 concurrency:
   group: macos-release-${{ github.ref }}
-  cancel-in-progress: "${{ !startsWith(github.ref, 'refs/tags/') }}"
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 jobs:
   build:
@@ -228,6 +228,7 @@ jobs:
           fi
 
           KEYCHAIN_PASS="$(openssl rand -base64 32)"
+          echo "::add-mask::${KEYCHAIN_PASS}"
           security create-keychain -p "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
           security set-keychain-settings -lut 21600 "${KEYCHAIN_PATH}"
           security unlock-keychain -p "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
@@ -330,6 +331,10 @@ jobs:
             shasum -a 256 -c SHA256SUMS
           )
 
+          dev_id_args=()
+          if [[ "${REQUIRE_NOTARIZATION}" == "true" || "${NOTARIZED}" == "true" ]]; then
+            dev_id_args+=(--require-developer-id)
+          fi
           for arch in arm64 x86_64 universal; do
             python3 tools/verify-macos-bundle.py \
               --app "dist/${arch}/TotalDrop.app" \
@@ -337,6 +342,7 @@ jobs:
               --build-number "${TOTALDROP_BUILD_NUMBER}" \
               --arch "${arch}" \
               --check-native \
+              ${dev_id_args[@]+"${dev_id_args[@]}"} \
               --dmg "${RELEASE_DIR}/TotalDrop-${TOTALDROP_VERSION}-${arch}.dmg" \
               --pkg "${RELEASE_DIR}/TotalDrop-${TOTALDROP_VERSION}-${arch}.pkg" \
               --sha256sums "${RELEASE_DIR}/SHA256SUMS"
@@ -384,3 +390,6 @@ jobs:
             ${{ runner.temp }}/macos-release-dist/TotalDrop-${{ needs.build.outputs.version }}-x86_64.pkg
             ${{ runner.temp }}/macos-release-dist/TotalDrop-${{ needs.build.outputs.version }}-universal.dmg
             ${{ runner.temp }}/macos-release-dist/TotalDrop-${{ needs.build.outputs.version }}-universal.pkg
+            ${{ runner.temp }}/macos-release-dist/SHA256SUMS
+            ${{ runner.temp }}/macos-release-dist/Casks/totaldrop.rb
+            ${{ runner.temp }}/macos-release-dist/Casks/totaldrop-x86_64.rb

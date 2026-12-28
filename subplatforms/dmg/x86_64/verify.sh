@@ -16,7 +16,9 @@ if [ "${1:-}" = "--check-recipe" ]; then
   [ -f "$WORKFLOW" ] || { echo "missing workflow $WORKFLOW" >&2; exit 1; }
   sh -n "$UNIT_DIR/build.sh"
   sh -n "$UNIT_DIR/verify.sh"
-  grep -q 'macos-dmg-x86_64-v\*' "$WORKFLOW"
+  ! grep -q 'attest-build-provenance' "$WORKFLOW"
+  [ -f "$REPO_ROOT/.github/workflows/macos-release.yml" ]
+  grep -q 'attest-build-provenance' "$REPO_ROOT/.github/workflows/macos-release.yml"
   echo "verify check ok: macos-dmg-x86_64"
   exit 0
 fi

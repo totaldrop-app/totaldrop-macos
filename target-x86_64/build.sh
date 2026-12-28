@@ -107,14 +107,19 @@ python3 "${ROOT_DIR}/tools/render-macos-lproj.py" --write --app "${APP_BUNDLE}"
 
 echo "APPL????" > "${APP_BUNDLE}/Contents/PkgInfo"
 
-if [[ "${BUILD_UNIVERSAL:-0}" == "1" && -f "${ROOT_DIR}/dist/arm64/TotalDrop.app/Contents/MacOS/TotalDropMac" ]]; then
+if [[ "${BUILD_UNIVERSAL:-0}" == "1" ]]; then
+  ARM64_APP="${ROOT_DIR}/dist/arm64/TotalDrop.app/Contents/MacOS/TotalDropMac"
+  if [[ ! -f "${ARM64_APP}" ]]; then
+    echo "error: BUILD_UNIVERSAL=1 but missing arm64 TotalDropMac executable: ${ARM64_APP}" >&2
+    exit 1
+  fi
   echo "==> [universal] Merging arm64 + x86_64 executables via lipo (ADR 0009)"
   rm -rf "${ROOT_DIR}/dist/universal/TotalDrop.app"
   mkdir -p "${ROOT_DIR}/dist/universal"
   cp -R "${APP_BUNDLE}" "${ROOT_DIR}/dist/universal/TotalDrop.app"
   lipo -create \
     -output "${ROOT_DIR}/dist/universal/TotalDrop.app/Contents/MacOS/TotalDropMac" \
-    "${ROOT_DIR}/dist/arm64/TotalDrop.app/Contents/MacOS/TotalDropMac" \
+    "${ARM64_APP}" \
     "${APP_BUNDLE}/Contents/MacOS/TotalDropMac"
 
   ARM64_EXT="${ROOT_DIR}/dist/arm64/TotalDrop.app/Contents/PlugIns/FinderShareExtension.appex/Contents/MacOS/FinderShareExtension"

@@ -18,6 +18,9 @@ cask "totaldrop" do
 
   app "TotalDrop.app"
 
+  uninstall quit:    "app.totaldrop.mac",
+            pkgutil: "app.totaldrop.mac.pkg"
+
   zap trash: [
     "~/Library/Application Scripts/app.totaldrop.mac",
     "~/Library/Application Support/TotalDrop",
