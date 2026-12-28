@@ -1,6 +1,9 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
+<!-- Provisioned App Store / TestFlight variant (Mac App Store builds require a
+     <TEAMID>.app.totaldrop.mac prefix matching the provisioning profile); direct
+     Developer ID builds sign with FinderShareExtension-entitlements.plist. -->
 <dict>
   <key>com.apple.security.app-sandbox</key>
   <true/>
