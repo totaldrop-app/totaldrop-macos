@@ -22,7 +22,12 @@ if [[ ! -d "${APP_BUNDLE}" ]]; then
 fi
 
 WORK_DIR="$(mktemp -d)"
-trap 'rm -rf "${WORK_DIR}"' EXIT
+cleanup_work() {
+  rm -rf "${WORK_DIR}"
+}
+trap cleanup_work EXIT
+trap 'cleanup_work; exit 130' INT
+trap 'cleanup_work; exit 143' TERM
 
 PAYLOAD_ROOT="${WORK_DIR}/payload"
 COMPONENT_PLIST="${WORK_DIR}/component.plist"
@@ -31,6 +36,23 @@ DIST_XML="${WORK_DIR}/distribution.xml"
 
 mkdir -p "${OUT_DIR}" "${PAYLOAD_ROOT}"
 cp -R "${APP_BUNDLE}" "${PAYLOAD_ROOT}/TotalDrop.app"
+if [[ -n "${SOURCE_DATE_EPOCH:-}" ]]; then
+  python3 - "${PAYLOAD_ROOT}" "${SOURCE_DATE_EPOCH}" <<'PY'
+import os, sys
+root, epoch = sys.argv[1], int(sys.argv[2])
+for dirpath, dirnames, filenames in os.walk(root, topdown=False):
+    for name in filenames + dirnames:
+        p = os.path.join(dirpath, name)
+        try:
+            os.utime(p, (epoch, epoch), follow_symlinks=False)
+        except (NotImplementedError, OSError):
+            pass
+    try:
+        os.utime(dirpath, (epoch, epoch), follow_symlinks=False)
+    except (NotImplementedError, OSError):
+        pass
+PY
+fi
 
 # Disable bundle relocation so upgrades always update /Applications/TotalDrop.app.
 pkgbuild --analyze --root "${PAYLOAD_ROOT}" "${COMPONENT_PLIST}"
@@ -98,11 +120,11 @@ fi
   cd "${OUT_DIR}"
   shasum -a 256 "${PKG_NAME}" > "${PKG_NAME}.sha256"
   if [[ -f SHA256SUMS ]]; then
-    grep -v " ${PKG_NAME}\$" SHA256SUMS > SHA256SUMS.tmp || true
+    awk -v name="${PKG_NAME}" '$2 != name && $2 != ("*" name)' SHA256SUMS > SHA256SUMS.tmp
     cat "${PKG_NAME}.sha256" >> SHA256SUMS.tmp
     mv SHA256SUMS.tmp SHA256SUMS
   else
-    cp "${PKG_NAME}.sha256" SHA256SUMS
+    mv "${PKG_NAME}.sha256" SHA256SUMS
   fi
   rm -f "${PKG_NAME}.sha256"
 )

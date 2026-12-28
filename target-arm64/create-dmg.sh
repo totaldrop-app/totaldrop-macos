@@ -22,12 +22,6 @@ if [[ ! -d "${APP_BUNDLE}" ]]; then
   exit 1
 fi
 
-mkdir -p "${OUT_DIR}"
-rm -rf "${STAGING_DIR}" "${DMG_PATH}"
-mkdir -p "${STAGING_DIR}"
-cp -R "${APP_BUNDLE}" "${STAGING_DIR}/TotalDrop.app"
-ln -s /Applications "${STAGING_DIR}/Applications"
-
 HDIUTIL_LOG_FILE=""
 SLEEP_PID=""
 cleanup_hdiutil_log() {
@@ -39,10 +33,34 @@ cleanup_hdiutil_log() {
     rm -f "${HDIUTIL_LOG_FILE}"
     HDIUTIL_LOG_FILE=""
   fi
+  rm -rf "${STAGING_DIR}"
 }
 trap cleanup_hdiutil_log EXIT
 trap 'cleanup_hdiutil_log; exit 130' INT
 trap 'cleanup_hdiutil_log; exit 143' TERM
+
+mkdir -p "${OUT_DIR}"
+rm -rf "${STAGING_DIR}" "${DMG_PATH}"
+mkdir -p "${STAGING_DIR}"
+cp -R "${APP_BUNDLE}" "${STAGING_DIR}/TotalDrop.app"
+ln -s /Applications "${STAGING_DIR}/Applications"
+if [[ -n "${SOURCE_DATE_EPOCH:-}" ]]; then
+  python3 - "${STAGING_DIR}" "${SOURCE_DATE_EPOCH}" <<'PY'
+import os, sys
+root, epoch = sys.argv[1], int(sys.argv[2])
+for dirpath, dirnames, filenames in os.walk(root, topdown=False):
+    for name in filenames + dirnames:
+        p = os.path.join(dirpath, name)
+        try:
+            os.utime(p, (epoch, epoch), follow_symlinks=False)
+        except (NotImplementedError, OSError):
+            pass
+    try:
+        os.utime(dirpath, (epoch, epoch), follow_symlinks=False)
+    except (NotImplementedError, OSError):
+        pass
+PY
+fi
 
 create_dmg_with_retry() {
   local staging_dir="$1"
@@ -114,6 +132,14 @@ fi
 
 (
   cd "${OUT_DIR}"
-  shasum -a 256 "${DMG_NAME}" > SHA256SUMS
+  shasum -a 256 "${DMG_NAME}" > "${DMG_NAME}.sha256"
+  if [[ -f SHA256SUMS ]]; then
+    awk -v name="${DMG_NAME}" '$2 != name && $2 != ("*" name)' SHA256SUMS > SHA256SUMS.tmp
+    cat "${DMG_NAME}.sha256" >> SHA256SUMS.tmp
+    mv SHA256SUMS.tmp SHA256SUMS
+  else
+    mv "${DMG_NAME}.sha256" SHA256SUMS
+  fi
+  rm -f "${DMG_NAME}.sha256"
 )
 echo "==> [arm64] Created ${DMG_PATH}"

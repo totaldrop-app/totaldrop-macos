@@ -31,6 +31,7 @@ jobs:
   rust-bridge:
     name: Rust Bridge & FFI (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -53,6 +54,7 @@ jobs:
   static-checks:
     name: Static assets, versions & subplatforms
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -82,6 +84,7 @@ jobs:
   macos-dual-arch:
     name: macOS Rust Tests, Dual-Arch FFI, Swift 6 & Bundle (macos-15)
     runs-on: macos-15
+    timeout-minutes: 60
     env:
       MACOSX_DEPLOYMENT_TARGET: "15.0"
     steps:
@@ -147,6 +150,7 @@ jobs:
   deny:
     name: Dependencies (cargo-deny)
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -158,6 +162,7 @@ jobs:
   reuse:
     name: Licenses (REUSE)
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -173,6 +178,7 @@ jobs:
   secrets:
     name: Secrets
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -229,6 +235,7 @@ jobs:
     if: always()
     needs: [rust-bridge, static-checks, macos-dual-arch, deny, reuse, secrets]
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - env:
           NEEDS: ${{ toJSON(needs) }}

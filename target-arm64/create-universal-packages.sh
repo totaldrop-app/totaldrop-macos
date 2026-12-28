@@ -50,6 +50,23 @@ DIST_XML="${WORK_DIR}/distribution.xml"
 mkdir -p "${OUT_DIR}" "${DMG_STAGING}" "${PAYLOAD_ROOT}"
 cp -R "${APP_BUNDLE}" "${DMG_STAGING}/TotalDrop.app"
 ln -s /Applications "${DMG_STAGING}/Applications"
+if [[ -n "${SOURCE_DATE_EPOCH:-}" ]]; then
+  python3 - "${DMG_STAGING}" "${SOURCE_DATE_EPOCH}" <<'PY'
+import os, sys
+root, epoch = sys.argv[1], int(sys.argv[2])
+for dirpath, dirnames, filenames in os.walk(root, topdown=False):
+    for name in filenames + dirnames:
+        p = os.path.join(dirpath, name)
+        try:
+            os.utime(p, (epoch, epoch), follow_symlinks=False)
+        except (NotImplementedError, OSError):
+            pass
+    try:
+        os.utime(dirpath, (epoch, epoch), follow_symlinks=False)
+    except (NotImplementedError, OSError):
+        pass
+PY
+fi
 
 rm -f "${DMG_PATH}" "${PKG_PATH}"
 create_dmg_with_retry() {
@@ -119,6 +136,23 @@ if [[ -n "${APPLE_DEVELOPER_ID_APPLICATION:-}" ]]; then
 fi
 
 cp -R "${APP_BUNDLE}" "${PAYLOAD_ROOT}/TotalDrop.app"
+if [[ -n "${SOURCE_DATE_EPOCH:-}" ]]; then
+  python3 - "${PAYLOAD_ROOT}" "${SOURCE_DATE_EPOCH}" <<'PY'
+import os, sys
+root, epoch = sys.argv[1], int(sys.argv[2])
+for dirpath, dirnames, filenames in os.walk(root, topdown=False):
+    for name in filenames + dirnames:
+        p = os.path.join(dirpath, name)
+        try:
+            os.utime(p, (epoch, epoch), follow_symlinks=False)
+        except (NotImplementedError, OSError):
+            pass
+    try:
+        os.utime(dirpath, (epoch, epoch), follow_symlinks=False)
+    except (NotImplementedError, OSError):
+        pass
+PY
+fi
 pkgbuild --analyze --root "${PAYLOAD_ROOT}" "${COMPONENT_PLIST}"
 python3 - "${COMPONENT_PLIST}" <<'PY'
 import plistlib

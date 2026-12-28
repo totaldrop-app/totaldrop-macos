@@ -1,16 +1,12 @@
 # SPDX-FileCopyrightText: 2026 The TotalDrop Contributors
 # SPDX-License-Identifier: GPL-3.0-or-later
 #
-# Dedicated sub-platform x CPU cloud packaging & Sigstore provenance workflow
-# for `macos-pkg-x86_64` (`totaldrop-macos`, ADR 0020).
-# PR-executed build jobs strictly hold `contents: read`; OIDC/attestation
-# permissions are isolated to the release-tag-only `attest` job.
+# Dedicated sub-platform x CPU verification workflow for `macos-pkg-x86_64`
+# (`totaldrop-macos`, ADR 0020). Signed, notarized, and Sigstore-attested
+# releases are produced exclusively by `.github/workflows/macos-release.yml`.
 name: Package (pkg / x86_64)
 
 on:
-  push:
-    tags:
-      - "macos-pkg-x86_64-v*"
   pull_request:
     paths:
       - "subplatforms/pkg/x86_64/**"
@@ -23,7 +19,7 @@ permissions:
 
 concurrency:
   group: pkg-pkg-x86_64-${{ github.ref }}
-  cancel-in-progress: "${{ !startsWith(github.ref, 'refs/tags/') }}"
+  cancel-in-progress: true
 
 jobs:
   package:
@@ -70,37 +66,3 @@ jobs:
             ${{ runner.temp }}/dist-pkg-x86_64/TotalDrop-0.3.0-beta.6-x86_64.pkg
             ${{ runner.temp }}/dist-pkg-x86_64/SHA256SUMS
           if-no-files-found: error
-
-  attest:
-    name: Attest Sigstore Provenance (pkg / x86_64)
-    needs: [package]
-    if: startsWith(github.ref, 'refs/tags/macos-pkg-x86_64-v')
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    permissions:
-      contents: read
-      id-token: write
-      attestations: write
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - name: Verify tagged commit is on main
-        shell: bash
-        run: |
-          set -euo pipefail
-          git fetch origin main
-          if ! git merge-base --is-ancestor "${GITHUB_SHA}" origin/main; then
-            echo "::error::Refusing to attest commit ${GITHUB_SHA} because it is not an ancestor of origin/main."
-            exit 1
-          fi
-      - name: Download verified sub-platform artifact
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: macos-pkg-x86_64
-          path: ${{ runner.temp }}/attest-pkg-x86_64
-      - name: Attest Sigstore OIDC build provenance on release tags
-        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
-        with:
-          subject-path: ${{ runner.temp }}/attest-pkg-x86_64/TotalDrop-0.3.0-beta.6-x86_64.pkg

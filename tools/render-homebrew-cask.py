@@ -29,12 +29,32 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 ARM64_PLACEHOLDER = "REPLACE_WITH_CI_ARM64_DMG_SHA256"
 X86_64_PLACEHOLDER = "REPLACE_WITH_CI_X86_64_DMG_SHA256"
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+VERSION_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.]+)?$")
+TAG_PREFIX_RE = re.compile(r"^[A-Za-z0-9._/-]+$")
 
 
 def read_app_version() -> str:
     cargo_toml = REPO_ROOT / "crates/totaldrop-macos-ffi/Cargo.toml"
     data = tomllib.loads(cargo_toml.read_text(encoding="utf-8"))
     return str(data["package"]["version"])
+
+
+def validate_version(value: str) -> str:
+    if not VERSION_RE.fullmatch(value):
+        raise ValueError(f"version must match SemVer without Ruby metacharacters, got {value!r}")
+    return value
+
+
+def validate_tag_prefix(value: str) -> str:
+    if (
+        not TAG_PREFIX_RE.fullmatch(value)
+        or ".." in value
+        or "//" in value
+        or value.startswith("/")
+        or value.endswith("/")
+    ):
+        raise ValueError(f"tag_prefix contains disallowed characters: {value!r}")
+    return value
 
 
 def validate_sha256(value: str, label: str, allow_placeholder: bool) -> str:
@@ -54,6 +74,8 @@ def render_dual_cask(
     tag_prefix: str = "macos-v",
     allow_placeholder: bool = True,
 ) -> str:
+    version = validate_version(version)
+    tag_prefix = validate_tag_prefix(tag_prefix)
     arm_sha = validate_sha256(arm64_sha256, "arm64_sha256", allow_placeholder)
     intel_sha = validate_sha256(x86_64_sha256, "x86_64_sha256", allow_placeholder)
     # REUSE-IgnoreStart (the literals below are templates for generated Casks, not this file's tags)
@@ -92,6 +114,9 @@ def render_dual_cask(
         "\n"
         '  app "TotalDrop.app"\n'
         "\n"
+        "  uninstall quit:    \"app.totaldrop.mac\",\n"
+        "            pkgutil: \"app.totaldrop.mac.pkg\"\n"
+        "\n"
         "  zap trash: [\n"
         '    "~/Library/Application Scripts/app.totaldrop.mac",\n'
         '    "~/Library/Application Support/TotalDrop",\n'
@@ -114,6 +139,8 @@ def render_single_arch_cask(
 ) -> str:
     if arch not in ("arm64", "x86_64"):
         raise ValueError(f"unsupported arch: {arch!r}")
+    version = validate_version(version)
+    tag_prefix = validate_tag_prefix(tag_prefix)
     digest = validate_sha256(sha256, f"{arch}_sha256", allow_placeholder)
     ruby_arch = ":arm64" if arch == "arm64" else ":x86_64"
     arch_label = "Apple Silicon" if arch == "arm64" else "Intel Mac"
@@ -142,6 +169,9 @@ def render_single_arch_cask(
         f"  depends_on arch: {ruby_arch}\n"
         "\n"
         '  app "TotalDrop.app"\n'
+        "\n"
+        "  uninstall quit:    \"app.totaldrop.mac\",\n"
+        "            pkgutil: \"app.totaldrop.mac.pkg\"\n"
         "\n"
         "  zap trash: [\n"
         '    "~/Library/Application Scripts/app.totaldrop.mac",\n'
@@ -190,6 +220,17 @@ def run_self_test() -> None:
     assert sample_arm in rendered_dual and sample_x86 in rendered_dual
     assert "~/Library/Application Support/TotalDrop" in rendered_dual
     assert 'depends_on macos: ">= :sequoia"' in rendered_dual
+    assert 'uninstall quit:    "app.totaldrop.mac",' in rendered_dual
+    assert 'pkgutil: "app.totaldrop.mac.pkg"' in rendered_dual
+
+    rendered_x86 = render_single_arch_cask(
+        version,
+        "x86_64",
+        sha256=sample_x86,
+        allow_placeholder=False,
+    )
+    assert sample_x86 in rendered_x86
+    assert 'pkgutil: "app.totaldrop.mac.pkg"' in rendered_x86
 
     # Negative test: placeholder must fail when allow_placeholder=False.
     try:
@@ -198,6 +239,36 @@ def run_self_test() -> None:
         pass
     else:
         raise AssertionError("expected placeholder SHA-256 to fail in release mode")
+
+    # Negative test: Ruby string / interpolation / path injection in version or tag_prefix must fail.
+    for bad_ver in ('0.3.0"; system("id"); "', '0.3.0#{`id`}', "0.3.0\n"):
+        try:
+            render_dual_cask(bad_ver, arm64_sha256=sample_arm, x86_64_sha256=sample_x86, allow_placeholder=False)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"expected malicious version {bad_ver!r} to fail")
+    for bad_prefix in (
+        'macos-v" + `id` + "',
+        'macos-v#{system("id")}',
+        "../macos-v",
+        "/macos-v",
+        "macos-v/",
+        "macos//v",
+        "macos-v\n",
+    ):
+        try:
+            render_dual_cask(
+                version,
+                arm64_sha256=sample_arm,
+                x86_64_sha256=sample_x86,
+                tag_prefix=bad_prefix,
+                allow_placeholder=False,
+            )
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"expected malicious tag_prefix {bad_prefix!r} to fail")
 
     with tempfile.TemporaryDirectory() as tmp:
         cask_file = Path(tmp) / "totaldrop.rb"
