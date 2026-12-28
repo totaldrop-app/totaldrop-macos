@@ -104,6 +104,11 @@ cp "${ROOT_DIR}/ui-swiftui-macos/Resources/Localizable.xcstrings" \
 cp "${ROOT_DIR}/ui-swiftui-macos/apple-app-site-association" \
    "${APP_BUNDLE}/Contents/Resources/apple-app-site-association"
 python3 "${ROOT_DIR}/tools/render-macos-lproj.py" --write --app "${APP_BUNDLE}"
+cp "${ROOT_DIR}/target-arm64/PrivacyInfo.xcprivacy" \
+   "${APP_BUNDLE}/Contents/Resources/PrivacyInfo.xcprivacy"
+mkdir -p "${APP_BUNDLE}/Contents/PlugIns/FinderShareExtension.appex/Contents/Resources"
+cp "${ROOT_DIR}/target-arm64/PrivacyInfo.xcprivacy" \
+   "${APP_BUNDLE}/Contents/PlugIns/FinderShareExtension.appex/Contents/Resources/PrivacyInfo.xcprivacy"
 
 echo "APPL????" > "${APP_BUNDLE}/Contents/PkgInfo"
 
