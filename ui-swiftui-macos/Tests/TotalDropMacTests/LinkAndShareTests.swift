@@ -1766,10 +1766,25 @@ struct LinkAndShareTests {
         #expect(textShowCount == 2)
         #expect(textActivateCount == 2)
         #expect(textModel.textPayload == "Shared via Services")
-        #expect(textModel.transientBanner == textModel.t("sendClipboardKept", fallback: "The text already typed is kept; the clipboard was not used."))
+        #expect(textModel.transientBanner == textModel.t("sendSharedTextKept", fallback: "The text already typed is kept; the shared text was not used."))
+        #expect(textModel.transientBanner != textModel.t("sendClipboardKept", fallback: "The text already typed is kept; the clipboard was not used."))
+
+        // Services text handoff also preserves an existing draft when the previous send failed.
+        textModel.phase = .failed(headline: "Could not send.", cause: nil, technicalDetail: "timeout")
+        textModel.transientBanner = nil
+        textService.sendTextFromService(textPasteboard, userData: nil, error: &serviceError)
+        #expect(textShowCount == 3)
+        #expect(textActivateCount == 3)
+        #expect(textModel.textPayload == "Shared via Services")
+        #expect(textModel.transientBanner == textModel.t("sendSharedTextKept", fallback: "The text already typed is kept; the shared text was not used."))
+        if case .failed = textModel.phase {
+            // Expected: failure state remains visible alongside the kept-draft banner.
+        } else {
+            Issue.record("expected phase to remain .failed after Services share, got \(textModel.phase)")
+        }
     }
 
-    @Test("Partial-failure notifications, idle open_send_text draft protection, and expired handoff notices behave correctly")
+    @Test("Partial-failure notifications, idle/failed open_send_text draft protection, and expired handoff notices behave correctly")
     @MainActor
     func partialFailureDraftGuardAndExpiredNotice() {
         let bridge = MockSessionBridge()
@@ -1805,7 +1820,30 @@ struct LinkAndShareTests {
         #expect(model.selectedTab == .send)
         #expect(model.sendTextMode)
         #expect(model.textPayload == "unsent draft")
-        #expect(model.transientBanner == model.t("sendClipboardKept", fallback: "The text already typed is kept; the clipboard was not used."))
+        #expect(model.transientBanner == model.t("sendSharedTextKept", fallback: "The text already typed is kept; the shared text was not used."))
+
+        // Failed session also preserves unsent textPayload so a retryable draft is not clobbered.
+        model.phase = .failed(headline: "Could not send.", cause: nil, technicalDetail: "timeout")
+        model.transientBanner = nil
+        model.handleExternalSharedText("incoming share after failure")
+        #expect(model.selectedTab == .send)
+        #expect(model.sendTextMode)
+        #expect(model.textPayload == "unsent draft")
+        #expect(model.transientBanner == model.t("sendSharedTextKept", fallback: "The text already typed is kept; the shared text was not used."))
+        if case .failed = model.phase {
+            // Expected: failure state remains visible alongside the kept-draft banner.
+        } else {
+            Issue.record("expected phase to remain .failed when preserving draft, got \(model.phase)")
+        }
+
+        // Failed session with an empty textPayload accepts fresh shared text and clears the failure.
+        model.textPayload = ""
+        model.handleExternalSharedText("fresh share after empty failure")
+        #expect(model.phase == .idle)
+        #expect(model.selectedTab == .send)
+        #expect(model.sendTextMode)
+        #expect(model.textPayload == "fresh share after empty failure")
+        #expect(model.transientBanner == nil)
 
         // Completed session does not treat leftover textPayload as an active unsent draft.
         model.phase = .completed(

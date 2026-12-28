@@ -192,5 +192,8 @@
   "launchAtLogin": "Lancarkan semasa log masuk",
   "launchAtLoginHint": "Buka TotalDrop secara automatik apabila anda log masuk.",
   "launchAtLoginNeedsApproval": "Benarkan TotalDrop dalam Seting Sistem > Item Log Masuk supaya bermula semasa log masuk.",
-  "openLoginItemsSettings": "Buka Item Log Masuk"
+  "openLoginItemsSettings": "Buka Item Log Masuk",
+  "sendSharedTextKept": "Teks yang telah ditaip dikekalkan; teks yang dikongsi tidak digunakan.",
+  "macosServiceSendText": "Hantar teks dengan TotalDrop",
+  "macosLocalNetworkUsage": "TotalDrop menggunakan rangkaian setempat anda untuk menghantar fail disulitkan secara terus antara peranti berdekatan tanpa melalui geganti."
 }

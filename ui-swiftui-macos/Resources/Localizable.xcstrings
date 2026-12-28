@@ -12505,6 +12505,438 @@
         }
       }
     },
+    "macosLocalNetworkUsage": {
+      "comment": "macOS Local Network permission prompt explaining why TotalDrop accesses nearby devices",
+      "extractionState": "manual",
+      "localizations": {
+        "ar": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "يستخدم TotalDrop شبكتك المحلية لإرسال الملفات المشفّرة مباشرةً بين الأجهزة القريبة دون المرور عبر مرحّل."
+          }
+        },
+        "bn": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "রিলে ছাড়া কাছাকাছি ডিভাইসের মধ্যে সরাসরি এনক্রিপ্টেড ফাইল পাঠাতে TotalDrop আপনার স্থানীয় নেটওয়ার্ক ব্যবহার করে।"
+          }
+        },
+        "cs": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "TotalDrop používá vaši místní síť k přímému odesílání šifrovaných souborů mezi blízkými zařízeními bez použití relé."
+          }
+        },
+        "da": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "TotalDrop bruger dit lokale netværk til at sende krypterede filer direkte mellem enheder i nærheden uden et relæ."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "TotalDrop verwendet dein lokales Netzwerk, um verschlüsselte Dateien direkt zwischen Geräten in der Nähe ohne Relay zu senden."
+          }
+        },
+        "el": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "Το TotalDrop χρησιμοποιεί το τοπικό σας δίκτυο για να στέλνει κρυπτογραφημένα αρχεία απευθείας μεταξύ κοντινών συσκευών χωρίς αναμεταδότη."
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "TotalDrop uses your local network to send encrypted files directly between nearby devices without going through a relay."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "TotalDrop usa tu red local para enviar archivos cifrados directamente entre dispositivos cercanos sin pasar por un relé."
+          }
+        },
+        "fa": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "TotalDrop از شبکه محلی شما برای ارسال مستقیم فایل‌های رمزنگاری‌شده بین دستگاه‌های نزدیک بدون استفاده از رله استفاده می‌کند."
+          }
+        },
+        "fi": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "TotalDrop käyttää lähiverkkoasi salattujen tiedostojen lähettämiseen suoraan lähellä olevien laitteiden välillä ilman välityspalvelinta."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "TotalDrop utilise votre réseau local pour envoyer des fichiers chiffrés directement entre appareils proches sans passer par un relais."
+          }
+        },
+        "he": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "TotalDrop משתמש ברשת המקומית שלך כדי לשלוח קבצים מוצפנים ישירות בין מכשירים קרובים בלי לעבור דרך ממסר."
+          }
+        },
+        "hi": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "रिले के बिना पास के डिवाइसों के बीच सीधे एन्क्रिप्ट की गई फ़ाइलें भेजने के लिए TotalDrop आपके स्थानीय नेटवर्क का उपयोग करता है।"
+          }
+        },
+        "hu": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "A TotalDrop a helyi hálózatodat használja, hogy közvetítő nélkül küldjön titkosított fájlokat a közeli eszközök között."
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "TotalDrop menggunakan jaringan lokal Anda untuk mengirim file terenkripsi secara langsung antarperangkat terdekat tanpa melalui relai."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "TotalDrop usa la tua rete locale per inviare file crittografati direttamente tra dispositivi vicini senza passare da un relay."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "TotalDrop はリレーを介さずに近くのデバイス間で暗号化ファイルを直接送信するためにローカルネットワークを使用します。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "TotalDrop은 릴레이를 거치지 않고 가까운 기기 간에 암호화된 파일을 직접 전송하기 위해 로컬 네트워크를 사용합니다."
+          }
+        },
+        "ms": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "TotalDrop menggunakan rangkaian setempat anda untuk menghantar fail disulitkan secara terus antara peranti berdekatan tanpa melalui geganti."
+          }
+        },
+        "nb": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "TotalDrop bruker det lokale nettverket ditt til å sende krypterte filer direkte mellom enheter i nærheten uten å gå via en reléserver."
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "TotalDrop gebruikt je lokale netwerk om versleutelde bestanden rechtstreeks tussen apparaten in de buurt te versturen zonder relay."
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "TotalDrop używa Twojej sieci lokalnej do bezpośredniego wysyłania zaszyfrowanych plików między pobliskimi urządzeniami bez przekaźnika."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "O TotalDrop usa sua rede local para enviar arquivos criptografados diretamente entre dispositivos próximos sem passar por um relay."
+          }
+        },
+        "pt-PT": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "O TotalDrop utiliza a sua rede local para enviar ficheiros encriptados diretamente entre dispositivos próximos sem passar por um relé."
+          }
+        },
+        "ro": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "TotalDrop folosește rețeaua locală pentru a trimite fișiere criptate direct între dispozitivele apropiate, fără releu."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "TotalDrop использует вашу локальную сеть для прямой отправки зашифрованных файлов между ближайшими устройствами без ретранслятора."
+          }
+        },
+        "sv": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "TotalDrop använder ditt lokala nätverk för att skicka krypterade filer direkt mellan enheter i närheten utan ett relä."
+          }
+        },
+        "sw": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "TotalDrop hutumia mtandao wako wa ndani kutuma faili zilizosimbwa moja kwa moja kati ya vifaa vilivyo karibu bila kupitia kituo cha kati."
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "TotalDrop ใช้เครือข่ายท้องถิ่นของคุณเพื่อส่งไฟล์ที่เข้ารหัสโดยตรงระหว่างอุปกรณ์ใกล้เคียงโดยไม่ผ่านรีเลย์"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "TotalDrop, şifrelenmiş dosyaları aktarma sunucusu kullanmadan yakındaki cihazlar arasında doğrudan göndermek için yerel ağınızı kullanır."
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "TotalDrop використовує вашу локальну мережу для прямої передачі зашифрованих файлів між найближчими пристроями без ретранслятора."
+          }
+        },
+        "ur": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "TotalDrop ریلے کے بغیر قریبی آلات کے درمیان براہِ راست انکرپٹڈ فائلیں بھیجنے کے لیے آپ کا مقامی نیٹ ورک استعمال کرتا ہے۔"
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "TotalDrop sử dụng mạng cục bộ của bạn để gửi tệp được mã hóa trực tiếp giữa các thiết bị ở gần mà không qua máy chủ chuyển tiếp."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "TotalDrop 使用你的本地网络在附近的设备之间直接发送加密文件，无需经过中继。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "TotalDrop 使用您的區域網路在附近的裝置之間直接傳送加密檔案，無需透過中繼。"
+          }
+        }
+      }
+    },
+    "macosServiceSendText": {
+      "comment": "macOS Finder Services menu item title for sending selected text with TotalDrop",
+      "extractionState": "manual",
+      "localizations": {
+        "ar": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "إرسال نص باستخدام TotalDrop"
+          }
+        },
+        "bn": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "TotalDrop দিয়ে টেক্সট পাঠান"
+          }
+        },
+        "cs": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "Poslat text pomocí TotalDrop"
+          }
+        },
+        "da": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "Send tekst med TotalDrop"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "Text mit TotalDrop senden"
+          }
+        },
+        "el": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "Αποστολή κειμένου με το TotalDrop"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Send text with TotalDrop"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "Enviar texto con TotalDrop"
+          }
+        },
+        "fa": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "ارسال متن با TotalDrop"
+          }
+        },
+        "fi": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "Lähetä teksti TotalDropilla"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "Envoyer du texte avec TotalDrop"
+          }
+        },
+        "he": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "שליחת טקסט עם TotalDrop"
+          }
+        },
+        "hi": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "TotalDrop से टेक्स्ट भेजें"
+          }
+        },
+        "hu": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "Szöveg küldése a TotalDroppal"
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "Kirim teks dengan TotalDrop"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "Invia testo con TotalDrop"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "TotalDrop でテキストを送信"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "TotalDrop으로 텍스트 보내기"
+          }
+        },
+        "ms": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "Hantar teks dengan TotalDrop"
+          }
+        },
+        "nb": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "Send tekst med TotalDrop"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "Tekst verzenden met TotalDrop"
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "Wyślij tekst przez TotalDrop"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "Enviar texto com o TotalDrop"
+          }
+        },
+        "pt-PT": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "Enviar texto com o TotalDrop"
+          }
+        },
+        "ro": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "Trimite text cu TotalDrop"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "Отправить текст через TotalDrop"
+          }
+        },
+        "sv": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "Skicka text med TotalDrop"
+          }
+        },
+        "sw": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "Tuma maandishi kwa TotalDrop"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "ส่งข้อความด้วย TotalDrop"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "TotalDrop ile metin gönder"
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "Надіслати текст через TotalDrop"
+          }
+        },
+        "ur": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "TotalDrop کے ساتھ متن بھیجیں"
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "Gửi văn bản bằng TotalDrop"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "用 TotalDrop 发送文本"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "用 TotalDrop 傳送文字"
+          }
+        }
+      }
+    },
     "metainfoAbout": {
       "comment": "Linux software centres: the paragraph that introduces TotalDrop on its page",
       "extractionState": "manual",
@@ -27142,6 +27574,222 @@
           "stringUnit": {
             "state": "needs_review",
             "value": "用 TotalDrop 接收我的檔案。代碼：{code}"
+          }
+        }
+      }
+    },
+    "sendSharedTextKept": {
+      "comment": "Banner shown on macOS when external shared text arrives while an unsent text draft is already typed",
+      "extractionState": "manual",
+      "localizations": {
+        "ar": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "تم الإبقاء على النص المكتوب، ولم يُستخدم النص المشارَك."
+          }
+        },
+        "bn": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "আগে লেখা টেক্সট রাখা হয়েছে; শেয়ার করা টেক্সট ব্যবহার করা হয়নি।"
+          }
+        },
+        "cs": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "Již napsaný text zůstal zachován; sdílený text nebyl použit."
+          }
+        },
+        "da": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "Den allerede indtastede tekst beholdes; den delte tekst blev ikke brugt."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "Der bereits eingegebene Text bleibt erhalten; der geteilte Text wurde nicht verwendet."
+          }
+        },
+        "el": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "Το κείμενο που έχετε ήδη πληκτρολογήσει διατηρήθηκε· το κοινόχρηστο κείμενο δεν χρησιμοποιήθηκε."
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The text already typed is kept; the shared text was not used."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "Se mantiene el texto ya escrito; no se usó el texto compartido."
+          }
+        },
+        "fa": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "متن نوشته‌شده حفظ شد؛ متن اشتراک‌گذاشته‌شده استفاده نشد."
+          }
+        },
+        "fi": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "Jo kirjoitettu teksti säilytettiin; jaettua tekstiä ei käytetty."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "Le texte déjà saisi est conservé ; le texte partagé n’a pas été utilisé."
+          }
+        },
+        "he": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "הטקסט שכבר הוקלד נשמר; הטקסט המשותף לא שימש."
+          }
+        },
+        "hi": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "पहले से लिखा गया टेक्स्ट सुरक्षित रखा गया है; साझा किया गया टेक्स्ट उपयोग नहीं किया गया।"
+          }
+        },
+        "hu": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "A már beírt szöveg megmaradt; a megosztott szöveget nem használtuk."
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "Teks yang sudah diketik tetap disimpan; teks yang dibagikan tidak digunakan."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "Il testo già scritto viene mantenuto; il testo condiviso non è stato usato."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "入力済みのテキストはそのままです。共有されたテキストは使われていません。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "이미 입력한 텍스트가 유지됩니다. 공유된 텍스트는 사용되지 않았습니다."
+          }
+        },
+        "ms": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "Teks yang telah ditaip dikekalkan; teks yang dikongsi tidak digunakan."
+          }
+        },
+        "nb": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "Teksten som allerede er skrevet beholdes; den delte teksten ble ikke brukt."
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "De al getypte tekst blijft behouden; de gedeelde tekst is niet gebruikt."
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "Wpisany już tekst został zachowany; udostępniony tekst nie został użyty."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "O texto já digitado foi mantido; o texto compartilhado não foi usado."
+          }
+        },
+        "pt-PT": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "O texto já escrito foi mantido; o texto partilhado não foi usado."
+          }
+        },
+        "ro": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "Textul deja introdus a fost păstrat; textul partajat nu a fost folosit."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "Уже введённый текст сохранён; текст, которым поделились, не использовался."
+          }
+        },
+        "sv": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "Texten som redan har skrivits behålls; den delade texten användes inte."
+          }
+        },
+        "sw": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "Maandishi yaliyoandikwa tayari yamehifadhiwa; maandishi yaliyoshirikiwa hayakutumika."
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "ข้อความที่พิมพ์ไว้แล้วยังคงอยู่ ไม่ได้ใช้ข้อความที่แชร์"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "Yazılmış metin korundu; paylaşılan metin kullanılmadı."
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "Уже введений текст збережено; текст, яким поділилися, не використовувався."
+          }
+        },
+        "ur": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "پہلے سے لکھا گیا متن برقرار رکھا گیا؛ شیئر کردہ متن استعمال نہیں کیا گیا۔"
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "Văn bản đã nhập vẫn được giữ lại; văn bản được chia sẻ không được dùng."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "已输入的文本保持不变，未使用共享的文本。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "已輸入的文字保持不變，未使用分享的文字。"
           }
         }
       }

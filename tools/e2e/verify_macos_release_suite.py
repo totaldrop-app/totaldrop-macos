@@ -48,6 +48,8 @@ def main() -> int:
     run_step("Version, header & Developer ID entitlements parity", [py, "tools/check-versions.py"], report)
     run_step("Deterministic Beam Drop AppIcon.icns check", [py, "tools/render-macos-assets.py", "--check"], report)
     run_step("35-locale Localizable.xcstrings parity & ARB gates", [py, "tools/check-xcstrings-parity.py", "--check"], report)
+    run_step("35-locale .lproj InfoPlist/ServicesMenu parity check", [py, "tools/render-macos-lproj.py", "--check"], report)
+    run_step("35-locale .lproj InfoPlist/ServicesMenu self-test", [py, "tools/render-macos-lproj.py", "--self-test"], report)
     run_step("Bundle & XAR .pkg verifier self-test", [py, "tools/verify-macos-bundle.py", "--self-test"], report)
     run_step("Homebrew Cask template parity", [py, "tools/render-homebrew-cask.py", "--check"], report)
     run_step("Homebrew Cask renderer self-test", [py, "tools/render-homebrew-cask.py", "--self-test"], report)

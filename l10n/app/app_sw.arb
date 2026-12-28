@@ -192,5 +192,8 @@
   "launchAtLogin": "Fungua unapoingia",
   "launchAtLoginHint": "Fungua TotalDrop kiotomatiki unapoingia.",
   "launchAtLoginNeedsApproval": "Ruhusu TotalDrop katika Mipangilio ya Mfumo > Vipengee vya Kuingia ili ianze unapoingia.",
-  "openLoginItemsSettings": "Fungua Vipengee vya Kuingia"
+  "openLoginItemsSettings": "Fungua Vipengee vya Kuingia",
+  "sendSharedTextKept": "Maandishi yaliyoandikwa tayari yamehifadhiwa; maandishi yaliyoshirikiwa hayakutumika.",
+  "macosServiceSendText": "Tuma maandishi kwa TotalDrop",
+  "macosLocalNetworkUsage": "TotalDrop hutumia mtandao wako wa ndani kutuma faili zilizosimbwa moja kwa moja kati ya vifaa vilivyo karibu bila kupitia kituo cha kati."
 }

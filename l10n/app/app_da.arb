@@ -192,5 +192,8 @@
   "launchAtLogin": "Start ved login",
   "launchAtLoginHint": "Åbn TotalDrop automatisk, når du logger ind.",
   "launchAtLoginNeedsApproval": "Tillad TotalDrop under Systemindstillinger > Logind-emner for at starte ved logind.",
-  "openLoginItemsSettings": "Åbn logind-emner"
+  "openLoginItemsSettings": "Åbn logind-emner",
+  "sendSharedTextKept": "Den allerede indtastede tekst beholdes; den delte tekst blev ikke brugt.",
+  "macosServiceSendText": "Send tekst med TotalDrop",
+  "macosLocalNetworkUsage": "TotalDrop bruger dit lokale netværk til at sende krypterede filer direkte mellem enheder i nærheden uden et relæ."
 }

@@ -192,5 +192,8 @@
   "launchAtLogin": "登录时打开",
   "launchAtLoginHint": "登录时自动打开 TotalDrop。",
   "launchAtLoginNeedsApproval": "请在“系统设置”>“登录项”中允许 TotalDrop，以便在登录时启动。",
-  "openLoginItemsSettings": "打开登录项"
+  "openLoginItemsSettings": "打开登录项",
+  "sendSharedTextKept": "已输入的文本保持不变，未使用共享的文本。",
+  "macosServiceSendText": "用 TotalDrop 发送文本",
+  "macosLocalNetworkUsage": "TotalDrop 使用你的本地网络在附近的设备之间直接发送加密文件，无需经过中继。"
 }

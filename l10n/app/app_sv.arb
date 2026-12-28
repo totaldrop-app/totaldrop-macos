@@ -192,5 +192,8 @@
   "launchAtLogin": "Öppna vid inloggning",
   "launchAtLoginHint": "Öppna TotalDrop automatiskt när du loggar in.",
   "launchAtLoginNeedsApproval": "Tillåt TotalDrop i Systeminställningar > Inloggningsobjekt för att starta vid inloggning.",
-  "openLoginItemsSettings": "Öppna inloggningsobjekt"
+  "openLoginItemsSettings": "Öppna inloggningsobjekt",
+  "sendSharedTextKept": "Texten som redan har skrivits behålls; den delade texten användes inte.",
+  "macosServiceSendText": "Skicka text med TotalDrop",
+  "macosLocalNetworkUsage": "TotalDrop använder ditt lokala nätverk för att skicka krypterade filer direkt mellan enheter i närheten utan ett relä."
 }

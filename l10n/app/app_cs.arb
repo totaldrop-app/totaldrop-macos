@@ -192,5 +192,8 @@
   "launchAtLogin": "Spustit při přihlášení",
   "launchAtLoginHint": "Při přihlášení automaticky otevřít TotalDrop.",
   "launchAtLoginNeedsApproval": "Chcete-li spouštět TotalDrop při přihlášení, povolte jej v Nastavení systému > Položky přihlášení.",
-  "openLoginItemsSettings": "Otevřít položky přihlášení"
+  "openLoginItemsSettings": "Otevřít položky přihlášení",
+  "sendSharedTextKept": "Již napsaný text zůstal zachován; sdílený text nebyl použit.",
+  "macosServiceSendText": "Poslat text pomocí TotalDrop",
+  "macosLocalNetworkUsage": "TotalDrop používá vaši místní síť k přímému odesílání šifrovaných souborů mezi blízkými zařízeními bez použití relé."
 }

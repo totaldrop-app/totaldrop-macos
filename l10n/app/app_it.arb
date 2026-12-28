@@ -192,5 +192,8 @@
   "launchAtLogin": "Avvia al login",
   "launchAtLoginHint": "Apri automaticamente TotalDrop all'accesso.",
   "launchAtLoginNeedsApproval": "Consenti TotalDrop in Impostazioni di Sistema > Elementi login per avviarlo all'accesso.",
-  "openLoginItemsSettings": "Apri Elementi login"
+  "openLoginItemsSettings": "Apri Elementi login",
+  "sendSharedTextKept": "Il testo già scritto viene mantenuto; il testo condiviso non è stato usato.",
+  "macosServiceSendText": "Invia testo con TotalDrop",
+  "macosLocalNetworkUsage": "TotalDrop usa la tua rete locale per inviare file crittografati direttamente tra dispositivi vicini senza passare da un relay."
 }

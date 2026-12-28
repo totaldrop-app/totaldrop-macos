@@ -192,5 +192,8 @@
   "launchAtLogin": "Abrir ao entrar",
   "launchAtLoginHint": "Abrir o TotalDrop automaticamente ao entrar.",
   "launchAtLoginNeedsApproval": "Permita o TotalDrop em Ajustes do Sistema > Itens de Início para abrir ao entrar.",
-  "openLoginItemsSettings": "Abrir Itens de Início"
+  "openLoginItemsSettings": "Abrir Itens de Início",
+  "sendSharedTextKept": "O texto já digitado foi mantido; o texto compartilhado não foi usado.",
+  "macosServiceSendText": "Enviar texto com o TotalDrop",
+  "macosLocalNetworkUsage": "O TotalDrop usa sua rede local para enviar arquivos criptografados diretamente entre dispositivos próximos sem passar por um relay."
 }
