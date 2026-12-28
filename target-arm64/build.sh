@@ -4,7 +4,7 @@
 #
 # Apple Silicon (M1-M4, aarch64-apple-darwin) build unit for TotalDrop on macOS.
 # Produces TotalDrop.app linked against libtotaldrop_macos_ffi.a with Kose AppIcon.icns,
-# 35-language Localizable.xcstrings, AASA, and FinderShareExtension.appex.
+# 35-language Localizable.xcstrings + .lproj/*.strings, AASA, and FinderShareExtension.appex.
 
 set -euo pipefail
 
@@ -104,6 +104,7 @@ cp "${ROOT_DIR}/ui-swiftui-macos/Resources/Localizable.xcstrings" \
    "${APP_BUNDLE}/Contents/Resources/Localizable.xcstrings"
 cp "${ROOT_DIR}/ui-swiftui-macos/apple-app-site-association" \
    "${APP_BUNDLE}/Contents/Resources/apple-app-site-association"
+python3 "${ROOT_DIR}/tools/render-macos-lproj.py" --write --app "${APP_BUNDLE}"
 
 echo "APPL????" > "${APP_BUNDLE}/Contents/PkgInfo"
 echo "==> [arm64] Bundle staged at ${APP_BUNDLE}"

@@ -746,7 +746,7 @@ mod tests {
         assert_eq!(strings("en-US").tag(), "en");
         assert_eq!(strings("tr-TR").tag(), "tr");
         assert_eq!(strings("xx").tag(), "en");
-        assert!(!strings("tr").is_draft());
+        assert!(strings("tr").is_draft());
         assert!(!strings("en").is_draft());
     }
 
@@ -930,7 +930,8 @@ mod tests {
         assert!(is_critical("verificationTitle"));
         assert!(!is_critical("settings"));
         assert!(!is_draft("tr", "verificationTitle"));
-        assert!(!has_drafts("tr"));
+        assert!(is_draft("tr", "sendSharedTextKept"));
+        assert!(has_drafts("tr"));
         assert!(!has_drafts("en"));
         assert!(!has_drafts("xx"));
     }

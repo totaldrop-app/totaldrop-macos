@@ -192,5 +192,8 @@
   "launchAtLogin": "เปิดเมื่อเข้าสู่ระบบ",
   "launchAtLoginHint": "เปิด TotalDrop โดยอัตโนมัติเมื่อคุณลงชื่อเข้าใช้",
   "launchAtLoginNeedsApproval": "อนุญาต TotalDrop ในการตั้งค่าระบบ > รายการเข้าสู่ระบบ เพื่อให้เริ่มทำงานเมื่อลงชื่อเข้าใช้",
-  "openLoginItemsSettings": "เปิดรายการเข้าสู่ระบบ"
+  "openLoginItemsSettings": "เปิดรายการเข้าสู่ระบบ",
+  "sendSharedTextKept": "ข้อความที่พิมพ์ไว้แล้วยังคงอยู่ ไม่ได้ใช้ข้อความที่แชร์",
+  "macosServiceSendText": "ส่งข้อความด้วย TotalDrop",
+  "macosLocalNetworkUsage": "TotalDrop ใช้เครือข่ายท้องถิ่นของคุณเพื่อส่งไฟล์ที่เข้ารหัสโดยตรงระหว่างอุปกรณ์ใกล้เคียงโดยไม่ผ่านรีเลย์"
 }

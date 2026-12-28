@@ -192,5 +192,8 @@
   "launchAtLogin": "登入時開啟",
   "launchAtLoginHint": "登入時自動開啟 TotalDrop。",
   "launchAtLoginNeedsApproval": "請在「系統設定」>「登入項目」中允許 TotalDrop，以便在登入時啟動。",
-  "openLoginItemsSettings": "開啟登入項目"
+  "openLoginItemsSettings": "開啟登入項目",
+  "sendSharedTextKept": "已輸入的文字保持不變，未使用分享的文字。",
+  "macosServiceSendText": "用 TotalDrop 傳送文字",
+  "macosLocalNetworkUsage": "TotalDrop 使用您的區域網路在附近的裝置之間直接傳送加密檔案，無需透過中繼。"
 }

@@ -291,5 +291,11 @@
   "launchAtLoginNeedsApproval": "Allow TotalDrop in System Settings > Login Items to start when you sign in.",
   "@launchAtLoginNeedsApproval": {"description": "Settings warning shown when macOS Login Items status is requiresApproval"},
   "openLoginItemsSettings": "Open Login Items",
-  "@openLoginItemsSettings": {"description": "Settings button that opens macOS System Settings Login Items page"}
+  "@openLoginItemsSettings": {"description": "Settings button that opens macOS System Settings Login Items page"},
+  "sendSharedTextKept": "The text already typed is kept; the shared text was not used.",
+  "@sendSharedTextKept": {"description": "Banner shown on macOS when external shared text arrives while an unsent text draft is already typed"},
+  "macosServiceSendText": "Send text with TotalDrop",
+  "@macosServiceSendText": {"description": "macOS Finder Services menu item title for sending selected text with TotalDrop"},
+  "macosLocalNetworkUsage": "TotalDrop uses your local network to send encrypted files directly between nearby devices without going through a relay.",
+  "@macosLocalNetworkUsage": {"description": "macOS Local Network permission prompt explaining why TotalDrop accesses nearby devices"}
 }

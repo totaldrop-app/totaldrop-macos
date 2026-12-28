@@ -192,5 +192,8 @@
   "launchAtLogin": "লগইন করলে চালু করুন",
   "launchAtLoginHint": "সাইন ইন করলে স্বয়ংক্রিয়ভাবে TotalDrop খুলুন।",
   "launchAtLoginNeedsApproval": "সাইন ইন করার সময় চালু হতে System Settings > Login Items-এ TotalDrop অনুমোদন করুন।",
-  "openLoginItemsSettings": "লগইন আইটেম খুলুন"
+  "openLoginItemsSettings": "লগইন আইটেম খুলুন",
+  "sendSharedTextKept": "আগে লেখা টেক্সট রাখা হয়েছে; শেয়ার করা টেক্সট ব্যবহার করা হয়নি।",
+  "macosServiceSendText": "TotalDrop দিয়ে টেক্সট পাঠান",
+  "macosLocalNetworkUsage": "রিলে ছাড়া কাছাকাছি ডিভাইসের মধ্যে সরাসরি এনক্রিপ্টেড ফাইল পাঠাতে TotalDrop আপনার স্থানীয় নেটওয়ার্ক ব্যবহার করে।"
 }

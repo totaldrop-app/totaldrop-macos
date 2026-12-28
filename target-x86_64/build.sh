@@ -103,6 +103,7 @@ cp "${ROOT_DIR}/ui-swiftui-macos/Resources/Localizable.xcstrings" \
    "${APP_BUNDLE}/Contents/Resources/Localizable.xcstrings"
 cp "${ROOT_DIR}/ui-swiftui-macos/apple-app-site-association" \
    "${APP_BUNDLE}/Contents/Resources/apple-app-site-association"
+python3 "${ROOT_DIR}/tools/render-macos-lproj.py" --write --app "${APP_BUNDLE}"
 
 echo "APPL????" > "${APP_BUNDLE}/Contents/PkgInfo"
 

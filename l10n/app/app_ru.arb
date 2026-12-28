@@ -192,5 +192,8 @@
   "launchAtLogin": "Запускать при входе",
   "launchAtLoginHint": "Автоматически открывать TotalDrop при входе в систему.",
   "launchAtLoginNeedsApproval": "Разрешите TotalDrop в Системных настройках > Объекты входа, чтобы запускать его при входе.",
-  "openLoginItemsSettings": "Открыть Объекты входа"
+  "openLoginItemsSettings": "Открыть Объекты входа",
+  "sendSharedTextKept": "Уже введённый текст сохранён; текст, которым поделились, не использовался.",
+  "macosServiceSendText": "Отправить текст через TotalDrop",
+  "macosLocalNetworkUsage": "TotalDrop использует вашу локальную сеть для прямой отправки зашифрованных файлов между ближайшими устройствами без ретранслятора."
 }

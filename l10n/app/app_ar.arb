@@ -192,5 +192,8 @@
   "launchAtLogin": "التشغيل عند تسجيل الدخول",
   "launchAtLoginHint": "افتح TotalDrop تلقائيًا عند تسجيل الدخول.",
   "launchAtLoginNeedsApproval": "اسمح لـ TotalDrop في إعدادات النظام > عناصر تسجيل الدخول للبدء عند تسجيل الدخول.",
-  "openLoginItemsSettings": "فتح عناصر تسجيل الدخول"
+  "openLoginItemsSettings": "فتح عناصر تسجيل الدخول",
+  "sendSharedTextKept": "تم الإبقاء على النص المكتوب، ولم يُستخدم النص المشارَك.",
+  "macosServiceSendText": "إرسال نص باستخدام TotalDrop",
+  "macosLocalNetworkUsage": "يستخدم TotalDrop شبكتك المحلية لإرسال الملفات المشفّرة مباشرةً بين الأجهزة القريبة دون المرور عبر مرحّل."
 }

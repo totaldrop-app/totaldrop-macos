@@ -192,5 +192,8 @@
   "launchAtLogin": "Open bij inloggen",
   "launchAtLoginHint": "Open TotalDrop automatisch wanneer u inlogt.",
   "launchAtLoginNeedsApproval": "Sta TotalDrop toe in Systeeminstellingen > Inlogonderdelen om bij het inloggen te starten.",
-  "openLoginItemsSettings": "Inlogonderdelen openen"
+  "openLoginItemsSettings": "Inlogonderdelen openen",
+  "sendSharedTextKept": "De al getypte tekst blijft behouden; de gedeelde tekst is niet gebruikt.",
+  "macosServiceSendText": "Tekst verzenden met TotalDrop",
+  "macosLocalNetworkUsage": "TotalDrop gebruikt je lokale netwerk om versleutelde bestanden rechtstreeks tussen apparaten in de buurt te versturen zonder relay."
 }

@@ -192,5 +192,8 @@
   "launchAtLogin": "لاگ ان پر شروع کریں",
   "launchAtLoginHint": "سائن ان کرتے وقت TotalDrop کو خودکار طور پر کھولیں۔",
   "launchAtLoginNeedsApproval": "سائن ان پر شروع کرنے کے لیے سسٹم سیٹنگز > لاگ اِن آئٹمز میں TotalDrop کی اجازت دیں۔",
-  "openLoginItemsSettings": "لاگ اِن آئٹمز کھولیں"
+  "openLoginItemsSettings": "لاگ اِن آئٹمز کھولیں",
+  "sendSharedTextKept": "پہلے سے لکھا گیا متن برقرار رکھا گیا؛ شیئر کردہ متن استعمال نہیں کیا گیا۔",
+  "macosServiceSendText": "TotalDrop کے ساتھ متن بھیجیں",
+  "macosLocalNetworkUsage": "TotalDrop ریلے کے بغیر قریبی آلات کے درمیان براہِ راست انکرپٹڈ فائلیں بھیجنے کے لیے آپ کا مقامی نیٹ ورک استعمال کرتا ہے۔"
 }

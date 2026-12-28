@@ -62,6 +62,7 @@ jobs:
           python3 tools/check-versions.py
           python3 tools/render-macos-assets.py --check
           python3 tools/check-xcstrings-parity.py --check
+          python3 tools/render-macos-lproj.py --check
           python3 tools/render-homebrew-cask.py --check
 
           VERSION="$(python3 -c 'import tomllib, pathlib; print(tomllib.loads(pathlib.Path("crates/totaldrop-macos-ffi/Cargo.toml").read_text())["package"]["version"])')"

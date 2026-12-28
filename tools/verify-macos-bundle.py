@@ -11,9 +11,11 @@ Validates:
   - Info.plist keys (`CFBundleIdentifier`, `CFBundleShortVersionString`, strictly numeric
     `CFBundleVersion`, `CFBundleIconFile`, `LSMinimumSystemVersion`, `CFBundleURLTypes`)
   - AppIcon.icns header magic and all 7 required PNG sizes (16..1024)
-  - Localizable.xcstrings 35-locale parity
+  - Localizable.xcstrings 35-locale parity and localized `.lproj/*.strings`
+    (`InfoPlist.strings` and `ServicesMenu.strings`) across app & extension
   - On macOS (`--check-native`): Mach-O architecture slices (`lipo -archs`),
-    non-system dylib hygiene (`otool -L`), and strict ad-hoc/Developer ID `codesign --verify`
+    non-system dylib hygiene (`otool -L`), `plutil -lint` on all `.lproj/*.strings`,
+    and strict ad-hoc/Developer ID `codesign --verify`
   - Optional `.dmg` + `SHA256SUMS` verification (`--dmg <path>`)
   - `--self-test` synthetic bundle validation for Linux static CI checks.
 """
@@ -325,12 +327,40 @@ def verify_bundle(
         detail = (parity_proc.stderr or parity_proc.stdout).strip()
         raise ValueError(f"Localizable.xcstrings failed full 35-locale parity check: {detail}")
 
+    lproj_script = Path(__file__).resolve().parent / "render-macos-lproj.py"
+    lproj_proc = subprocess.run(
+        [sys.executable, str(lproj_script), "--check", "--app", str(app_bundle)],
+        capture_output=True,
+        text=True,
+    )
+    if lproj_proc.returncode != 0:
+        detail = (lproj_proc.stderr or lproj_proc.stdout).strip()
+        raise ValueError(f"localized .lproj/*.strings failed 35-locale check: {detail}")
+
     aasa = json.loads(aasa_path.read_text(encoding="utf-8"))
     app_ids = aasa.get("applinks", {}).get("details", [{}])[0].get("appIDs", [])
     if not any(aid.endswith(".app.totaldrop.mac") for aid in app_ids):
         raise ValueError("apple-app-site-association missing app.totaldrop.mac")
 
     if check_native:
+        if shutil.which("plutil"):
+            strings_files = sorted(
+                [
+                    *contents.glob("Resources/*.lproj/*.strings"),
+                    *ext_contents.glob("Resources/*.lproj/*.strings"),
+                ]
+            )
+            if not strings_files:
+                raise ValueError("no localized .lproj/*.strings files found for plutil -lint")
+            lint_proc = subprocess.run(
+                ["plutil", "-lint", *(str(sf.resolve()) for sf in strings_files)],
+                capture_output=True,
+                text=True,
+            )
+            if lint_proc.returncode != 0:
+                detail = (lint_proc.stderr or lint_proc.stdout).strip()
+                raise ValueError(f"plutil -lint failed on localized .strings files: {detail}")
+
         verify_native_binary(exe_path, "TotalDropMac", expected_arch, require_extension_main=False)
         verify_native_binary(
             ext_exe_path,
@@ -457,7 +487,26 @@ def run_self_test() -> None:
             repo / "ui-swiftui-macos/apple-app-site-association",
             app / "Contents" / "Resources" / "apple-app-site-association",
         )
+        lproj_script = Path(__file__).resolve().parent / "render-macos-lproj.py"
+        subprocess.run(
+            [sys.executable, str(lproj_script), "--write", "--app", str(app)],
+            check=True,
+            stdout=subprocess.DEVNULL,
+        )
         verify_bundle(app, "0.3.0-beta.6", "6", check_native=False)
+
+        # Negative test: missing localized ServicesMenu.strings must be rejected.
+        tr_services = app / "Contents" / "Resources" / "tr.lproj" / "ServicesMenu.strings"
+        tr_services_backup = tr_services.read_text(encoding="utf-8")
+        tr_services.unlink()
+        try:
+            verify_bundle(app, "0.3.0-beta.6", "6", check_native=False)
+        except ValueError as exc:
+            if "localized .lproj/*.strings" not in str(exc):
+                raise AssertionError(f"unexpected missing-lproj error: {exc}") from exc
+        else:
+            raise AssertionError("expected missing tr.lproj/ServicesMenu.strings to fail")
+        tr_services.write_text(tr_services_backup, encoding="utf-8")
 
         # Entitlement / provisioning-profile pairing self-tests:
         # 1. Direct Developer ID entitlements need no embedded.provisionprofile.

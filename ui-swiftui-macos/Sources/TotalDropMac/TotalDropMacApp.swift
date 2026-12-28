@@ -692,12 +692,19 @@ public final class MacAppModel {
             }
         case "open_send_text":
             guard let text = result.text, !text.isEmpty else { return }
-            if phase == .idle && !textPayload.isEmpty {
+            let preservesDraft: Bool
+            switch phase {
+            case .idle, .failed:
+                preservesDraft = true
+            case .preparing, .waitingForReceiver, .waitingForAccept, .connecting, .offerPending, .declining, .transferring, .completed:
+                preservesDraft = false
+            }
+            if preservesDraft && !textPayload.isEmpty {
                 selectedTab = .send
                 sendTextMode = true
                 transientBanner = t(
-                    "sendClipboardKept",
-                    fallback: "The text already typed is kept; the clipboard was not used."
+                    "sendSharedTextKept",
+                    fallback: "The text already typed is kept; the shared text was not used."
                 )
                 return
             }
@@ -746,7 +753,7 @@ public final class MacAppModel {
         ingestHandoffEnvelope(envelope, nowUnixSecs: now, verifyOnDisk: verifyOnDisk)
     }
 
-    /// Routes external plain text from macOS Services ("Send with TotalDrop") through
+    /// Routes external plain text from macOS Services ("Send text with TotalDrop") through
     /// the Rust handoff encoder and `MAX_TEXT` / Bidi validator.
     public func handleExternalSharedText(_ rawText: String) {
         let now = Self.currentUnixSeconds()

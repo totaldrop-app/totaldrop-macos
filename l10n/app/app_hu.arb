@@ -192,5 +192,8 @@
   "launchAtLogin": "Indítás bejelentkezéskor",
   "launchAtLoginHint": "A TotalDrop automatikus megnyitása bejelentkezéskor.",
   "launchAtLoginNeedsApproval": "Engedélyezze a TotalDrop alkalmazást a Rendszerbeállítások > Bejelentkezési elemek részben, hogy bejelentkezéskor elinduljon.",
-  "openLoginItemsSettings": "Bejelentkezési elemek megnyitása"
+  "openLoginItemsSettings": "Bejelentkezési elemek megnyitása",
+  "sendSharedTextKept": "A már beírt szöveg megmaradt; a megosztott szöveget nem használtuk.",
+  "macosServiceSendText": "Szöveg küldése a TotalDroppal",
+  "macosLocalNetworkUsage": "A TotalDrop a helyi hálózatodat használja, hogy közvetítő nélkül küldjön titkosított fájlokat a közeli eszközök között."
 }

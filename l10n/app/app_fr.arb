@@ -192,5 +192,8 @@
   "launchAtLogin": "Ouvrir à la connexion",
   "launchAtLoginHint": "Ouvrir automatiquement TotalDrop à l'ouverture de session.",
   "launchAtLoginNeedsApproval": "Autorisez TotalDrop dans Réglages Système > Ouverture pour qu'il démarre à la connexion.",
-  "openLoginItemsSettings": "Ouvrir Ouverture"
+  "openLoginItemsSettings": "Ouvrir Ouverture",
+  "sendSharedTextKept": "Le texte déjà saisi est conservé ; le texte partagé n’a pas été utilisé.",
+  "macosServiceSendText": "Envoyer du texte avec TotalDrop",
+  "macosLocalNetworkUsage": "TotalDrop utilise votre réseau local pour envoyer des fichiers chiffrés directement entre appareils proches sans passer par un relais."
 }

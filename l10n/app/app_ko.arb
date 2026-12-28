@@ -192,5 +192,8 @@
   "launchAtLogin": "로그인 시 열기",
   "launchAtLoginHint": "로그인할 때 TotalDrop을 자동으로 엽니다.",
   "launchAtLoginNeedsApproval": "로그인 시 시작하려면 시스템 설정 > 로그인 항목에서 TotalDrop을 허용하세요.",
-  "openLoginItemsSettings": "로그인 항목 열기"
+  "openLoginItemsSettings": "로그인 항목 열기",
+  "sendSharedTextKept": "이미 입력한 텍스트가 유지됩니다. 공유된 텍스트는 사용되지 않았습니다.",
+  "macosServiceSendText": "TotalDrop으로 텍스트 보내기",
+  "macosLocalNetworkUsage": "TotalDrop은 릴레이를 거치지 않고 가까운 기기 간에 암호화된 파일을 직접 전송하기 위해 로컬 네트워크를 사용합니다."
 }

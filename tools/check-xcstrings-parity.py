@@ -385,7 +385,7 @@ def render_apple_xcstrings(bundle: CatalogBundle) -> str:
             )
             state = (
                 "translated"
-                if (reviewed or is_gated_critical)
+                if ((reviewed and key not in drafts) or is_gated_critical)
                 else "needs_review"
             )
             localizations[tag] = {

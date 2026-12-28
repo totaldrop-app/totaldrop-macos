@@ -192,5 +192,8 @@
   "launchAtLogin": "Uruchamiaj przy logowaniu",
   "launchAtLoginHint": "Otwieraj TotalDrop automatycznie po zalogowaniu.",
   "launchAtLoginNeedsApproval": "Zezwól na TotalDrop w Ustawieniach systemowych > Elementy logowania, aby uruchamiał się przy logowaniu.",
-  "openLoginItemsSettings": "Otwórz elementy logowania"
+  "openLoginItemsSettings": "Otwórz elementy logowania",
+  "sendSharedTextKept": "Wpisany już tekst został zachowany; udostępniony tekst nie został użyty.",
+  "macosServiceSendText": "Wyślij tekst przez TotalDrop",
+  "macosLocalNetworkUsage": "TotalDrop używa Twojej sieci lokalnej do bezpośredniego wysyłania zaszyfrowanych plików między pobliskimi urządzeniami bez przekaźnika."
 }
