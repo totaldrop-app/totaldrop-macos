@@ -34,6 +34,45 @@ import tempfile
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
+EXPECTED_PRIVACY_API_REASONS: dict[str, frozenset[str]] = {
+    "NSPrivacyAccessedAPICategoryUserDefaults": frozenset({"CA92.1"}),
+    "NSPrivacyAccessedAPICategoryFileTimestamp": frozenset({"C617.1", "0A2A.1"}),
+    "NSPrivacyAccessedAPICategorySystemBootTime": frozenset({"35F9.1"}),
+}
+
+
+def verify_privacy_manifest(manifest_path: Path, label: str) -> None:
+    if not manifest_path.is_file() or manifest_path.stat().st_size == 0:
+        raise ValueError(f"missing or empty PrivacyInfo.xcprivacy for {label}: {manifest_path}")
+    try:
+        ET.parse(manifest_path)
+    except ET.ParseError as exc:
+        raise ValueError(f"{label}: invalid XML in PrivacyInfo.xcprivacy ({exc})") from exc
+    data = plistlib.loads(manifest_path.read_bytes())
+    if not isinstance(data, dict):
+        raise ValueError(f"{label}: PrivacyInfo.xcprivacy root must be a dict")
+    if data.get("NSPrivacyTracking") is not False:
+        raise ValueError(f"{label}: NSPrivacyTracking must be false")
+    if data.get("NSPrivacyTrackingDomains") != []:
+        raise ValueError(f"{label}: NSPrivacyTrackingDomains must be empty")
+    if data.get("NSPrivacyCollectedDataTypes") != []:
+        raise ValueError(f"{label}: NSPrivacyCollectedDataTypes must be empty")
+    apis = data.get("NSPrivacyAccessedAPITypes")
+    if not isinstance(apis, list):
+        raise ValueError(f"{label}: NSPrivacyAccessedAPITypes must be a list")
+    by_type = {
+        item.get("NSPrivacyAccessedAPIType"): set(item.get("NSPrivacyAccessedAPITypeReasons", []))
+        for item in apis
+        if isinstance(item, dict)
+    }
+    for api_type, expected_reasons in EXPECTED_PRIVACY_API_REASONS.items():
+        missing = sorted(expected_reasons - by_type.get(api_type, set()))
+        if missing:
+            raise ValueError(
+                f"{label}: PrivacyInfo.xcprivacy missing {api_type} reason(s): {', '.join(missing)}"
+            )
+
+
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 REQUIRED_ICNS_SLOTS: tuple[tuple[bytes, int], ...] = (
     (b"icp4", 16),
@@ -237,10 +276,12 @@ def verify_bundle(
     icns_path = contents / "Resources" / "AppIcon.icns"
     xcstrings_path = contents / "Resources" / "Localizable.xcstrings"
     aasa_path = contents / "Resources" / "apple-app-site-association"
+    privacy_path = contents / "Resources" / "PrivacyInfo.xcprivacy"
     ext_root = contents / "PlugIns" / "FinderShareExtension.appex"
     ext_contents = ext_root / "Contents"
     ext_plist_path = ext_contents / "Info.plist"
     ext_exe_path = ext_contents / "MacOS" / "FinderShareExtension"
+    ext_privacy_path = ext_contents / "Resources" / "PrivacyInfo.xcprivacy"
 
     for req in (
         info_plist_path,
@@ -249,11 +290,16 @@ def verify_bundle(
         icns_path,
         xcstrings_path,
         aasa_path,
+        privacy_path,
         ext_plist_path,
         ext_exe_path,
+        ext_privacy_path,
     ):
         if not req.is_file() or req.stat().st_size == 0:
             raise ValueError(f"missing or empty bundle component: {req}")
+
+    verify_privacy_manifest(privacy_path, "TotalDrop.app")
+    verify_privacy_manifest(ext_privacy_path, "FinderShareExtension.appex")
 
     if pkg_info_path.read_text(encoding="utf-8").strip() != "APPL????":
         raise ValueError("PkgInfo must contain APPL????")
@@ -641,6 +687,15 @@ def run_self_test() -> None:
             check=True,
             stdout=subprocess.DEVNULL,
         )
+        shutil.copyfile(
+            repo / "target-arm64/PrivacyInfo.xcprivacy",
+            app / "Contents" / "Resources" / "PrivacyInfo.xcprivacy",
+        )
+        (ext_root / "Contents" / "Resources").mkdir(parents=True)
+        shutil.copyfile(
+            repo / "target-arm64/PrivacyInfo.xcprivacy",
+            ext_root / "Contents" / "Resources" / "PrivacyInfo.xcprivacy",
+        )
         verify_bundle(app, "0.3.0-beta.6", "6", check_native=False)
 
         # Negative test: missing localized ServicesMenu.strings must be rejected.
@@ -655,6 +710,35 @@ def run_self_test() -> None:
         else:
             raise AssertionError("expected missing tr.lproj/ServicesMenu.strings to fail")
         tr_services.write_text(tr_services_backup, encoding="utf-8")
+
+        # Negative tests for PrivacyInfo.xcprivacy presence and schema invariants.
+        for target_privacy, label in (
+            (app / "Contents" / "Resources" / "PrivacyInfo.xcprivacy", "TotalDrop.app"),
+            (ext_root / "Contents" / "Resources" / "PrivacyInfo.xcprivacy", "FinderShareExtension.appex"),
+        ):
+            orig_privacy = target_privacy.read_bytes()
+            target_privacy.unlink()
+            try:
+                verify_bundle(app, "0.3.0-beta.6", "6", check_native=False)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError(f"expected missing PrivacyInfo.xcprivacy for {label} to fail")
+            target_privacy.write_bytes(orig_privacy.replace(b"<false/>", b"<true/>", 1))
+            try:
+                verify_privacy_manifest(target_privacy, label)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError(f"expected NSPrivacyTracking=true for {label} to fail")
+            target_privacy.write_bytes(orig_privacy.replace(b"<string>0A2A.1</string>", b"", 1))
+            try:
+                verify_privacy_manifest(target_privacy, label)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError(f"expected missing 0A2A.1 reason for {label} to fail")
+            target_privacy.write_bytes(orig_privacy)
 
         # Entitlement / provisioning-profile pairing self-tests:
         # 1. Direct Developer ID entitlements need no embedded.provisionprofile.
