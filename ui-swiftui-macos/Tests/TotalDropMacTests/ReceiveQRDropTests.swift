@@ -219,6 +219,13 @@ struct ReceiveQRDropTests {
         #expect(screenshotDims.width == 6_016 && screenshotDims.height == 3_384)
         #expect(ReceiveView.validateQRImageDimensions(data: screenshot6K))
 
+        try autoreleasepool {
+            let photo48MP = try #require(Self.makeBlankWhitePNG(width: 8_064, height: 6_048))
+            let photo48MPDims = try #require(Self.readImageDimensions(from: photo48MP))
+            #expect(photo48MPDims.width == 8_064 && photo48MPDims.height == 6_048)
+            #expect(ReceiveView.validateQRImageDimensions(data: photo48MP))
+        }
+
         let overPixels = try #require(Self.makeBlankGrayPNG(width: 8_000, height: 8_000))
         let overDims = try #require(Self.readImageDimensions(from: overPixels))
         #expect(overDims.width == 8_000 && overDims.height == 8_000)
@@ -487,6 +494,78 @@ struct ReceiveQRDropTests {
         ctx.interpolationQuality = .none
         ctx.draw(left, in: CGRect(x: margin, y: margin, width: leftWidth, height: leftHeight))
         ctx.draw(right, in: CGRect(x: margin + leftWidth + gap, y: margin, width: rightWidth, height: rightHeight))
+        return ctx.makeImage().flatMap(encodeCGImageAsPNG)
+    }
+
+    @Test("ReceiveView rejects SVG/PDF/ICNS/ICO, multi-frame images, RGBA byte-budget bombs, and oversized QR payloads (M-06)")
+    func receiveViewRejectsVectorsMultiFrameRGBABombsAndHugePayloads() throws {
+        // Explicit raster allowlist rejects .svg, .pdf, .icns, .ico.
+        let svgURL = URL(fileURLWithPath: "/tmp/code.svg", isDirectory: false)
+        let icnsURL = URL(fileURLWithPath: "/tmp/icon.icns", isDirectory: false)
+        let icoURL = URL(fileURLWithPath: "/tmp/favicon.ico", isDirectory: false)
+        let pdfURL = URL(fileURLWithPath: "/tmp/doc.pdf", isDirectory: false)
+        let webpURL = URL(fileURLWithPath: "/tmp/code.webp", isDirectory: false)
+        #expect(ReceiveView.firstSupportedQRImageURL(from: [svgURL, icnsURL, icoURL, pdfURL]) == nil)
+        #expect(ReceiveView.firstSupportedQRImageURL(from: [svgURL, webpURL]) == webpURL)
+
+        // Multi-frame animated GIF and multi-page TIFF are rejected (CGImageSourceGetCount != 1).
+        let multiFrameGIF = try #require(Self.makeTwoFrameImage(as: UTType.gif.identifier as CFString))
+        #expect(!ReceiveView.validateQRImageDimensions(data: multiFrameGIF))
+        #expect(ReceiveView.decodeQRPayloads(from: multiFrameGIF).isEmpty)
+
+        let multiPageTIFF = try #require(Self.makeTwoFrameImage(as: UTType.tiff.identifier as CFString))
+        #expect(!ReceiveView.validateQRImageDimensions(data: multiPageTIFF))
+
+        // Channel-aware byte budget rejects 16-bit RGBA PNG exceeding maxDecodedBytes even when pixelCount * bytesPerSample <= maxPixels.
+        let rgba16 = try #require(Self.makeBlankRGBA16PNG(width: 200, height: 200))
+        // 200 * 200 = 40,000 px; bytesPerSample = 2 -> weightedPixels = 80,000; 4 channels -> 320,000 bytes.
+        #expect(ReceiveView.validateQRImageDimensions(data: rgba16, maxPixels: 100_000, maxDecodedBytes: 320_000))
+        #expect(!ReceiveView.validateQRImageDimensions(data: rgba16, maxPixels: 100_000, maxDecodedBytes: 319_999))
+
+        // Oversized QR payloads (> 4 KiB) are filtered out.
+        let okPayload = "totaldrop://r/7-harbor-rocket"
+        let hugePayload = String(repeating: "A", count: ReceiveView.maxQRPayloadBytes + 1)
+        #expect(ReceiveView.filterQRPayloads([okPayload, hugePayload, ""]) == [okPayload])
+    }
+
+    private static func makeTwoFrameImage(as typeIdentifier: CFString) -> Data? {
+        guard let ctx = CGContext(
+            data: nil,
+            width: 32,
+            height: 32,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ),
+        let frame = ctx.makeImage()
+        else {
+            return nil
+        }
+        let data = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(data, typeIdentifier, 2, nil) else {
+            return nil
+        }
+        CGImageDestinationAddImage(dest, frame, nil)
+        CGImageDestinationAddImage(dest, frame, nil)
+        guard CGImageDestinationFinalize(dest) else { return nil }
+        return data as Data
+    }
+
+    private static func makeBlankRGBA16PNG(width: Int, height: Int) -> Data? {
+        guard let ctx = CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 16,
+            bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            return nil
+        }
+        ctx.setFillColor(red: 1, green: 1, blue: 1, alpha: 0.5)
+        ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
         return ctx.makeImage().flatMap(encodeCGImageAsPNG)
     }
 

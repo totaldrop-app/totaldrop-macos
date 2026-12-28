@@ -106,10 +106,18 @@ public struct ReceiveView: View {
         }
         .fileImporter(
             isPresented: $isQRImagePickerPresented,
-            allowedContentTypes: [.image],
+            allowedContentTypes: Self.allowedQRImageTypes,
             allowsMultipleSelection: false
         ) { result in
-            if case .success(let urls) = result, let imageURL = urls.first {
+            if case .success(let urls) = result {
+                guard let imageURL = Self.firstSupportedQRImageURL(from: urls) else {
+                    model.invalidateQRImports()
+                    model.transientBanner = model.t(
+                        "receiveQrNotFound",
+                        fallback: "There is no TotalDrop code in that image."
+                    )
+                    return
+                }
                 readQRCode(from: imageURL)
             }
         }
@@ -199,11 +207,12 @@ public struct ReceiveView: View {
             }
 
             HStack(spacing: 10) {
-                Text(model.destinationDisplayPath)
+                Text(MacAppModel.isolateLTR(model.destinationDisplayPath))
                     .font(.caption.monospaced())
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
                     .truncationMode(.middle)
+                    .environment(\.layoutDirection, .leftToRight)
 
                 Button {
                     model.chooseDestinationFolderWithPanel()
@@ -285,11 +294,12 @@ public struct ReceiveView: View {
                     .fixedSize(horizontal: false, vertical: true)
             } else {
                 HStack(spacing: 8) {
-                    Text(model.destinationDisplayPath)
+                    Text(MacAppModel.isolateLTR(model.destinationDisplayPath))
                         .font(.caption.monospaced())
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                         .truncationMode(.middle)
+                        .environment(\.layoutDirection, .leftToRight)
                     Spacer()
                     Button(model.t("chooseFolder", fallback: "Choose folder")) {
                         model.chooseDestinationFolderWithPanel()
@@ -302,7 +312,9 @@ public struct ReceiveView: View {
 
             if hasHiddenControls {
                 Label(
-                    model.t("receiveTextHidden", fallback: "The text holds hidden characters, shown as U+…."),
+                    isText
+                        ? model.t("receiveTextHidden", fallback: "The text holds hidden characters, shown as U+….")
+                        : "\(model.t("receiveOffer", fallback: "Incoming files")) · U+…",
                     systemImage: "exclamationmark.shield"
                 )
                 .font(.caption)
@@ -312,11 +324,12 @@ public struct ReceiveView: View {
 
             if !names.isEmpty {
                 VStack(alignment: .leading, spacing: 4) {
-                    ForEach(names.prefix(10), id: \.self) { item in
-                        Text("• \(item)")
+                    ForEach(Array(names.prefix(10).enumerated()), id: \.offset) { _, item in
+                        Text("• \(MacAppModel.isolateLTR(item))")
                             .font(.callout.monospaced())
                             .lineLimit(2)
                             .truncationMode(.middle)
+                            .environment(\.layoutDirection, .leftToRight)
                     }
                     if let more = moreNamesLine {
                         Text(more)
@@ -374,18 +387,25 @@ public struct ReceiveView: View {
     }
 
     private func verificationWordsBox(words: [String]) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text(model.t("verificationTitle", fallback: "Verification words"))
+        let titleText = model.t("verificationTitle", fallback: "Verification words")
+        let hintText = model.t(
+            "verificationHint",
+            fallback: "The other person sees the same four words. If they differ, stop."
+        )
+        return VStack(alignment: .leading, spacing: 4) {
+            Text(titleText)
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.secondary)
+                .environment(\.layoutDirection, model.effectiveLayoutDirection(for: titleText))
                 .accessibilityAddTraits(.isHeader)
             Text(words.joined(separator: " · "))
                 .font(.headline.monospaced())
                 .textSelection(.enabled)
                 .environment(\.layoutDirection, .leftToRight)
-            Text(model.t("verificationHint", fallback: "The other person sees the same four words. If they differ, stop."))
+            Text(hintText)
                 .font(.caption)
                 .foregroundStyle(.secondary)
+                .environment(\.layoutDirection, model.effectiveLayoutDirection(for: hintText))
                 .fixedSize(horizontal: false, vertical: true)
         }
         .padding(12)
@@ -515,6 +535,18 @@ public struct ReceiveView: View {
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
     }
 
+    /// Explicit raster image UTTypes permitted for QR decoding (excludes `.svg`, `.pdf`, `.icns`, `.ico`).
+    nonisolated static let allowedQRImageTypes: [UTType] = [
+        .png,
+        .jpeg,
+        .heic,
+        .heif,
+        .tiff,
+        .bmp,
+        .gif,
+        .webP,
+    ]
+
     /// Upper bound on QR image bytes read into memory before Vision decoding (`20 MiB`).
     nonisolated static let maxQRImageBytes: Int = 20 * 1024 * 1024
 
@@ -524,9 +556,53 @@ public struct ReceiveView: View {
     /// Upper bound on total decoded QR image pixels (`width * height <= 50 MP`).
     nonisolated static let maxQRImagePixels: Int = 50 * 1_000_000
 
-    /// Returns the first local regular image `file://` URL from a dropped or pasted URL list.
-    /// Remote URLs, directories (including without a trailing slash), symlinks, and non-image
-    /// extensions are rejected. Descriptor-based validation remains enforced in `readBoundedQRImageData`.
+    /// Upper bound on uncompressed decoded image memory (`width * height * channels * bytesPerSample <= 200 MB`, covering 50 MP 8-bit RGBA).
+    nonisolated static let maxQRDecodedBytes: Int = 200 * 1_000_000
+
+    /// Maximum thumbnail edge passed to Vision (`2048 px`) so high-resolution photos decode with bounded RAM.
+    nonisolated static let maxQRThumbnailPixelSize: Int = 2_048
+
+    /// Upper bound on a single decoded QR payload in UTF-8 bytes (`4 KiB`).
+    nonisolated static let maxQRPayloadBytes: Int = 4_096
+
+    /// Upper bound on synchronous Vision decode time on the dedicated serial queue (`5 s`).
+    nonisolated static let qrDecodeTimeoutSeconds: TimeInterval = 5.0
+
+    private nonisolated static let qrDecodeQueue = DispatchQueue(
+        label: "app.totaldrop.mac.qr-decode",
+        qos: .userInitiated
+    )
+
+    private final class QRDecodeResultBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var payloads: [String] = []
+        private var cancelled = false
+
+        func cancel() {
+            lock.withLock { cancelled = true }
+        }
+
+        func isCancelled() -> Bool {
+            lock.withLock { cancelled }
+        }
+
+        func set(_ value: [String]) {
+            lock.withLock {
+                if !cancelled {
+                    payloads = value
+                }
+            }
+        }
+
+        func get() -> [String] {
+            lock.withLock { payloads }
+        }
+    }
+
+    /// Returns the first local regular raster image `file://` URL from a dropped or picked URL list.
+    /// Remote URLs, directories (including without a trailing slash), symlinks, and vector/non-raster
+    /// types (such as `.svg`, `.pdf`, `.icns`, `.ico`) are rejected. Descriptor-based validation
+    /// remains enforced in `readBoundedQRImageData`.
     nonisolated static func firstSupportedQRImageURL(from urls: [URL]) -> URL? {
         urls.first { url in
             guard url.isFileURL,
@@ -547,7 +623,7 @@ public struct ReceiveView: View {
             else {
                 return false
             }
-            return type.conforms(to: .image)
+            return allowedQRImageTypes.contains { type.conforms(to: $0) }
         }
     }
 
@@ -584,14 +660,14 @@ public struct ReceiveView: View {
         return data.isEmpty ? nil : data
     }
 
-    /// Reads a local QR image once with `O_NOFOLLOW | O_NONBLOCK`, verifying via `fstat`
+    /// Reads a local QR image once with `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`, verifying via `fstat`
     /// that it is a non-empty regular file within `maxBytes`.
     nonisolated static func readBoundedQRImageData(
         from imageURL: URL,
         maxBytes: Int = maxQRImageBytes
     ) -> Data? {
         guard imageURL.isFileURL, maxBytes > 0 else { return nil }
-        let fd = Darwin.open(imageURL.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+        let fd = Darwin.open(imageURL.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
         guard fd >= 0 else { return nil }
         defer { _ = Darwin.close(fd) }
 
@@ -607,22 +683,35 @@ public struct ReceiveView: View {
         return readAllBytesBounded(fd: fd, maxBytes: maxBytes, reserveHint: Int(st.st_size))
     }
 
-    /// Validates image dimensions and sample bit depth via ImageIO metadata only (no pixel decoding)
-    /// to reject decompression bombs before invoking Vision. Higher sample depths (e.g., 10-bit HEIC,
-    /// 16-bit RGBA PNG, 32-bit float TIFF) scale the effective pixel budget down proportionally.
+    /// Validates container format, single-frame count, dimensions, sample bit depth, and
+    /// channel-aware uncompressed byte budget via ImageIO metadata only (no pixel decoding)
+    /// to reject decompression bombs and multi-frame/vector inputs before invoking Vision.
     nonisolated static func validateQRImageDimensions(
         data: Data,
         maxDimension: Int = maxQRImageDimension,
-        maxPixels: Int = maxQRImagePixels
+        maxPixels: Int = maxQRImagePixels,
+        maxDecodedBytes: Int = maxQRDecodedBytes
     ) -> Bool {
-        guard !data.isEmpty, maxDimension > 0, maxPixels > 0 else { return false }
+        guard !data.isEmpty, maxDimension > 0, maxPixels > 0, maxDecodedBytes > 0 else { return false }
         let sourceOptions: [CFString: Any] = [
             kCGImageSourceShouldCache: false,
             kCGImageSourceShouldCacheImmediately: false,
         ]
         guard let source = CGImageSourceCreateWithData(data as CFData, sourceOptions as CFDictionary),
-              CGImageSourceGetCount(source) > 0,
-              let properties = CGImageSourceCopyPropertiesAtIndex(
+              CGImageSourceGetCount(source) == 1
+        else {
+            return false
+        }
+        if let rawType = CGImageSourceGetType(source) as String?,
+           let containerType = UTType(rawType)
+        {
+            guard allowedQRImageTypes.contains(where: { containerType.conforms(to: $0) }) else {
+                return false
+            }
+        } else {
+            return false
+        }
+        guard let properties = CGImageSourceCopyPropertiesAtIndex(
                   source,
                   0,
                   sourceOptions as CFDictionary
@@ -664,35 +753,113 @@ public struct ReceiveView: View {
         } else {
             bytesPerSample = 1
         }
+        let channels = estimatedChannelCount(from: properties)
         let width = Int(widthDouble)
         let height = Int(heightDouble)
         let (pixelCount, overflow) = width.multipliedReportingOverflow(by: height)
         guard !overflow, pixelCount > 0 else { return false }
         let (weightedPixels, weightedOverflow) = pixelCount.multipliedReportingOverflow(by: bytesPerSample)
-        return !weightedOverflow && weightedPixels > 0 && weightedPixels <= maxPixels
+        guard !weightedOverflow, weightedPixels > 0, weightedPixels <= maxPixels else {
+            return false
+        }
+        let (decodedBytes, decodedOverflow) = weightedPixels.multipliedReportingOverflow(by: channels)
+        return !decodedOverflow && decodedBytes > 0 && decodedBytes <= maxDecodedBytes
     }
 
-    /// Decodes all QR payloads from `imageData` after validating header dimensions.
+    private nonisolated static func estimatedChannelCount(from properties: [CFString: Any]) -> Int {
+        let hasAlpha = (properties[kCGImagePropertyHasAlpha] as? Bool) == true
+        let colorModel = properties[kCGImagePropertyColorModel] as? String
+        switch colorModel {
+        case kCGImagePropertyColorModelGray as String:
+            return hasAlpha ? 2 : 1
+        case kCGImagePropertyColorModelRGB as String:
+            return hasAlpha ? 4 : 3
+        case kCGImagePropertyColorModelCMYK as String:
+            return hasAlpha ? 5 : 4
+        case kCGImagePropertyColorModelLab as String:
+            return hasAlpha ? 4 : 3
+        default:
+            return 4
+        }
+    }
+
+    /// Filters decoded QR payloads to reject oversized payloads (`> maxBytes`).
+    nonisolated static func filterQRPayloads(
+        _ payloads: [String],
+        maxBytes: Int = maxQRPayloadBytes
+    ) -> [String] {
+        guard maxBytes > 0 else { return [] }
+        return payloads.filter { !$0.isEmpty && $0.utf8.count <= maxBytes }
+    }
+
+    /// Decodes bounded QR payloads from `imageData` via a downsampled non-cached `CGImage`
+    /// thumbnail executed on a dedicated serial queue with a bounded timeout.
     nonisolated static func decodeQRPayloads(
         from imageData: Data,
         maxDimension: Int = maxQRImageDimension,
-        maxPixels: Int = maxQRImagePixels
+        maxPixels: Int = maxQRImagePixels,
+        maxDecodedBytes: Int = maxQRDecodedBytes,
+        maxPayloadBytes: Int = maxQRPayloadBytes,
+        timeoutSeconds: TimeInterval = qrDecodeTimeoutSeconds
     ) -> [String] {
         guard !Task.isCancelled,
-              validateQRImageDimensions(data: imageData, maxDimension: maxDimension, maxPixels: maxPixels),
+              validateQRImageDimensions(
+                  data: imageData,
+                  maxDimension: maxDimension,
+                  maxPixels: maxPixels,
+                  maxDecodedBytes: maxDecodedBytes
+              ),
               !Task.isCancelled
         else {
             return []
         }
-        let request = VNDetectBarcodesRequest()
-        request.symbologies = [.qr]
-        let handler = VNImageRequestHandler(data: imageData, options: [:])
-        do {
-            try handler.perform([request])
-            return request.results?.compactMap(\.payloadStringValue) ?? []
-        } catch {
+
+        let box = QRDecodeResultBox()
+        let done = DispatchSemaphore(value: 0)
+        qrDecodeQueue.async {
+            defer { done.signal() }
+            guard !box.isCancelled() else { return }
+            let sourceOptions: [CFString: Any] = [
+                kCGImageSourceShouldCache: false,
+                kCGImageSourceShouldCacheImmediately: false,
+            ]
+            guard let source = CGImageSourceCreateWithData(imageData as CFData, sourceOptions as CFDictionary) else {
+                return
+            }
+            let thumbOptions: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: maxQRThumbnailPixelSize,
+                kCGImageSourceShouldCache: false,
+                kCGImageSourceShouldCacheImmediately: false,
+            ]
+            guard !box.isCancelled(),
+                  let cgImage = CGImageSourceCreateThumbnailAtIndex(
+                      source,
+                      0,
+                      thumbOptions as CFDictionary
+                  )
+            else {
+                return
+            }
+            let request = VNDetectBarcodesRequest()
+            request.symbologies = [.qr]
+            let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
+            do {
+                try handler.perform([request])
+                let raw = request.results?.compactMap(\.payloadStringValue) ?? []
+                box.set(filterQRPayloads(raw, maxBytes: maxPayloadBytes))
+            } catch {
+                box.set([])
+            }
+        }
+
+        let waitResult = done.wait(timeout: .now() + max(0.05, timeoutSeconds))
+        guard waitResult == .success, !Task.isCancelled else {
+            box.cancel()
             return []
         }
+        return box.get()
     }
 
     private func readQRCode(from imageURL: URL) {

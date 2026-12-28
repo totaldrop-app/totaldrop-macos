@@ -267,9 +267,10 @@ public struct SendView: View {
                         .resizable()
                         .frame(width: 20, height: 20)
                         .accessibilityHidden(true)
-                    Text(safeName)
+                    Text(MacAppModel.isolateLTR(safeName))
                         .lineLimit(1)
                         .truncationMode(.middle)
+                        .environment(\.layoutDirection, .leftToRight)
                     Spacer()
                     Button(role: .destructive) {
                         model.removeSelectedFile(url)
@@ -412,18 +413,25 @@ public struct SendView: View {
     }
 
     private func verificationWordsBox(words: [String]) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text(model.t("verificationTitle", fallback: "Verification words"))
+        let titleText = model.t("verificationTitle", fallback: "Verification words")
+        let hintText = model.t(
+            "verificationHint",
+            fallback: "The other person sees the same four words. If they differ, stop."
+        )
+        return VStack(alignment: .leading, spacing: 4) {
+            Text(titleText)
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.secondary)
+                .environment(\.layoutDirection, model.effectiveLayoutDirection(for: titleText))
                 .accessibilityAddTraits(.isHeader)
             Text(words.joined(separator: " · "))
                 .font(.headline.monospaced())
                 .textSelection(.enabled)
                 .environment(\.layoutDirection, .leftToRight)
-            Text(model.t("verificationHint", fallback: "The other person sees the same four words. If they differ, stop."))
+            Text(hintText)
                 .font(.caption)
                 .foregroundStyle(.secondary)
+                .environment(\.layoutDirection, model.effectiveLayoutDirection(for: hintText))
                 .fixedSize(horizontal: false, vertical: true)
         }
         .padding(12)
