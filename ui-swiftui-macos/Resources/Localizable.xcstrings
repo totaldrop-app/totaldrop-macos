@@ -12685,7 +12685,7 @@
         },
         "tr": {
           "stringUnit": {
-            "state": "needs_review",
+            "state": "translated",
             "value": "TotalDrop, şifrelenmiş dosyaları aktarma sunucusu kullanmadan yakındaki cihazlar arasında doğrudan göndermek için yerel ağınızı kullanır."
           }
         },
@@ -12901,7 +12901,7 @@
         },
         "tr": {
           "stringUnit": {
-            "state": "needs_review",
+            "state": "translated",
             "value": "TotalDrop ile metin gönder"
           }
         },
@@ -27758,7 +27758,7 @@
         },
         "tr": {
           "stringUnit": {
-            "state": "needs_review",
+            "state": "translated",
             "value": "Yazılmış metin korundu; paylaşılan metin kullanılmadı."
           }
         },
