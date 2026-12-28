@@ -162,11 +162,7 @@
     },
     "tr": {
       "reviewed": true,
-      "draft": [
-        "sendSharedTextKept",
-        "macosServiceSendText",
-        "macosLocalNetworkUsage"
-      ],
+      "draft": [],
       "noWords": "hayır|h|yok"
     },
     "uk": {
