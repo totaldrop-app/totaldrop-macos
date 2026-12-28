@@ -452,12 +452,30 @@ def verify_developer_id_pkgutil_output(output: str, label: str) -> None:
         raise ValueError(f"{label}: pkgutil missing leaf '1. Developer ID Installer:' authority")
 
 
+DEVELOPER_ID_APP_REQUIREMENT = (
+    "anchor apple generic "
+    "and certificate 1[field.1.2.840.113635.100.6.2.6] /* exists */ "
+    "and certificate leaf[field.1.2.840.113635.100.6.1.13] /* exists */"
+)
+
+
 def verify_developer_id_codesign(
     target: Path,
     label: str,
     *,
     require_runtime: bool = True,
 ) -> None:
+    req_proc = subprocess.run(
+        ["codesign", "--verify", "--strict", f"-R={DEVELOPER_ID_APP_REQUIREMENT}", str(target)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if req_proc.returncode != 0:
+        detail = (req_proc.stderr or req_proc.stdout).strip() or f"exit {req_proc.returncode}"
+        raise ValueError(
+            f"{label}: failed Apple-anchored Developer ID Application requirement: {detail}"
+        )
     proc = subprocess.run(
         ["codesign", "-dv", "--verbose=4", str(target)],
         capture_output=True,
@@ -1221,18 +1239,41 @@ def run_self_test() -> None:
             f"{hashlib.sha256(valid_dmg.read_bytes()).hexdigest()}  {valid_dmg.name}\n",
             encoding="utf-8",
         )
+        req_marker = tmp_path / "req-checked"
         shim_scripts = {
             "codesign": (
                 "#!/bin/sh\n"
                 "if [ \"$1\" = \"-dv\" ]; then\n"
                 "  printf 'Authority=Developer ID Application: Example Org (TEAMID1234)\\n' >&2\n"
+                "elif [ \"$1\" = \"--verify\" ] && [ \"$3\" = \"-R=" + DEVELOPER_ID_APP_REQUIREMENT + "\" ]; then\n"
+                "  if [ \"${FAIL_CODESIGN_REQ:-0}\" = \"1\" ]; then\n"
+                "    printf 'test failed to satisfy code requirement(s)\\n' >&2\n"
+                "    exit 3\n"
+                "  fi\n"
+                f"  : > '{req_marker}'\n"
                 "fi\n"
                 "exit 0\n"
             ),
             "spctl": "#!/bin/sh\nexit 0\n",
             "xcrun": "#!/bin/sh\nexit 0\n",
             "hdiutil": "#!/bin/sh\nexit 0\n",
-            "xar": "#!/bin/sh\nprintf 'Distribution\\nTotalDrop-component.pkg\\n'\nexit 0\n",
+            "xar": (
+                "#!/usr/bin/env python3\n"
+                "import pathlib, sys\n"
+                "mode = sys.argv[1]\n"
+                "if mode == '-tf':\n"
+                "    print('Distribution\\nTotalDrop-component.pkg\\nTotalDrop-component.pkg/PackageInfo')\n"
+                "elif mode == '-xf':\n"
+                "    for name in sys.argv[3:]:\n"
+                "        p = pathlib.Path(name)\n"
+                "        p.parent.mkdir(parents=True, exist_ok=True)\n"
+                "        if name == 'Distribution':\n"
+                "            p.write_text(" + repr(valid_dist_arm64) + ", encoding='utf-8')\n"
+                "        else:\n"
+                "            p.write_text(" + repr(valid_pkg_info) + ", encoding='utf-8')\n"
+                "else:\n"
+                "    raise SystemExit(f'unexpected xar mode {mode}')\n"
+            ),
             "pkgutil": (
                 "#!/bin/sh\n"
                 "printf '   Status: signed by a developer certificate issued by Apple for distribution\\n'\n"
@@ -1248,8 +1289,18 @@ def run_self_test() -> None:
         os.environ["PATH"] = f"{shim_dir}:{old_path}"
         try:
             verify_dmg(valid_dmg, dmg_sums, check_native=True, require_developer_id=True)
+            assert req_marker.is_file(), "expected Apple-anchored codesign -R check to run"
             verify_pkg(valid_pkg, sums, check_native=True, require_developer_id=True)
+            os.environ["FAIL_CODESIGN_REQ"] = "1"
+            try:
+                verify_developer_id_codesign(valid_dmg, valid_dmg.name, require_runtime=False)
+            except ValueError as exc:
+                if "Apple-anchored Developer ID Application" not in str(exc):
+                    raise AssertionError(f"unexpected anchor failure message: {exc}") from exc
+            else:
+                raise AssertionError("expected non-Apple-anchored signature to fail")
         finally:
+            os.environ.pop("FAIL_CODESIGN_REQ", None)
             os.environ["PATH"] = old_path
 
         # Negative CLI test: --require-developer-id without --check-native must fail.

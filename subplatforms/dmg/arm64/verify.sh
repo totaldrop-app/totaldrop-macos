@@ -16,7 +16,10 @@ if [ "${1:-}" = "--check-recipe" ]; then
   [ -f "$WORKFLOW" ] || { echo "missing workflow $WORKFLOW" >&2; exit 1; }
   sh -n "$UNIT_DIR/build.sh"
   sh -n "$UNIT_DIR/verify.sh"
-  ! grep -q 'attest-build-provenance' "$WORKFLOW"
+  if grep -q 'attest-build-provenance' "$WORKFLOW"; then
+    echo "error: unexpected attest-build-provenance in $WORKFLOW (must live solely in macos-release.yml)" >&2
+    exit 1
+  fi
   [ -f "$REPO_ROOT/.github/workflows/macos-release.yml" ]
   grep -q 'attest-build-provenance' "$REPO_ROOT/.github/workflows/macos-release.yml"
   echo "verify check ok: macos-dmg-arm64"
