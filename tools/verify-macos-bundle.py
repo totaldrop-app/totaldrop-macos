@@ -490,8 +490,13 @@ def verify_pkg_component_package_info(xml_text: str) -> None:
     root = _parse_safe_xml(xml_text, "PackageInfo")
     if root.tag != "pkg-info":
         raise ValueError(f"PackageInfo: unexpected root tag {root.tag!r}")
-    if root.findall(".//relocate"):
-        raise ValueError("PackageInfo: bundle relocation (<relocate>) must be disabled")
+    if root.attrib.get("relocatable") == "true":
+        raise ValueError("PackageInfo: pkg-info relocatable='true' is forbidden")
+    for relocate_elem in root.findall(".//relocate"):
+        # Apple pkgbuild emits an empty <relocate/> element when BundleIsRelocatable=false;
+        # reject any child element (e.g. <bundle id="..."/>), attribute, or text content.
+        if list(relocate_elem) or relocate_elem.attrib or (relocate_elem.text or "").strip():
+            raise ValueError("PackageInfo: bundle relocation (<relocate>) must be disabled")
     if root.findall(".//scripts"):
         raise ValueError("PackageInfo: installer <scripts> are forbidden")
 
@@ -880,10 +885,18 @@ def run_self_test() -> None:
             else:
                 raise AssertionError(f"expected Distribution XML rejection for {bad_label}")
 
-        valid_pkg_info = '<pkg-info identifier="app.totaldrop.mac.pkg"><bundle-version/></pkg-info>'
-        verify_pkg_component_package_info(valid_pkg_info)
+        for valid_pkg_info in (
+            '<pkg-info identifier="app.totaldrop.mac.pkg"><bundle-version/></pkg-info>',
+            '<pkg-info identifier="app.totaldrop.mac.pkg" relocatable="false"><bundle-version/><relocate/></pkg-info>',
+            '<pkg-info identifier="app.totaldrop.mac.pkg"><bundle-version/><relocate>\n  </relocate></pkg-info>',
+        ):
+            verify_pkg_component_package_info(valid_pkg_info)
         for bad_label, bad_info in (
             ("relocate", '<pkg-info><relocate><bundle id="app.totaldrop.mac"/></relocate></pkg-info>'),
+            ("nested appex relocate", '<pkg-info><relocate><bundle id="app.totaldrop.mac.FinderShareExtension"/></relocate></pkg-info>'),
+            ("relocatable attr", '<pkg-info relocatable="true"><relocate/></pkg-info>'),
+            ("relocate attr", '<pkg-info><relocate enabled="true"/></pkg-info>'),
+            ("relocate text", '<pkg-info><relocate>true</relocate></pkg-info>'),
             ("scripts", '<pkg-info><scripts><postinstall file="./postinstall"/></scripts></pkg-info>'),
             ("wrong root", "<other/>"),
             ("namespaced relocate", '<pkg-info><relocate xmlns="http://example.invalid"/></pkg-info>'),
