@@ -7,7 +7,8 @@
 //! - Privacy-hardened background notification planning (`UNUserNotificationCenter`);
 //! - Single-source keep-awake (`IOPMAssertion`, `#340`) and graceful quit policy.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::collections::{HashSet, VecDeque};
+use std::sync::{LazyLock, Mutex};
 
 use serde_json::{Value, json};
 
@@ -32,10 +33,76 @@ pub const HANDOFF_TTL_SECS: u64 = 120;
 /// Maximum tolerated forward clock skew for a handoff envelope timestamp.
 pub const MAX_FUTURE_SKEW_SECS: u64 = 60;
 
+/// Maximum length of an accepted handoff envelope `nonce` string.
+const MAX_HANDOFF_NONCE_LEN: usize = 128;
+
+/// Maximum number of accepted handoff nonces retained for in-process replay deduplication.
+const MAX_REPLAY_CACHE_ENTRIES: usize = 256;
+
 /// Maximum notification body characters displayed by Notification Center.
 const MAX_NOTIFICATION_BODY_CHARS: usize = 240;
 
-static NEXT_HANDOFF_SEQ: AtomicU64 = AtomicU64::new(1);
+struct NonceReplayCache {
+    order: VecDeque<String>,
+    seen: HashSet<String>,
+}
+
+impl NonceReplayCache {
+    fn new() -> Self {
+        Self {
+            order: VecDeque::with_capacity(MAX_REPLAY_CACHE_ENTRIES),
+            seen: HashSet::with_capacity(MAX_REPLAY_CACHE_ENTRIES),
+        }
+    }
+
+    fn is_seen(&self, nonce: &str) -> bool {
+        self.seen.contains(nonce)
+    }
+
+    /// Returns `true` if `nonce` is fresh and records it; `false` on replay.
+    fn record_if_fresh(&mut self, nonce: &str) -> bool {
+        if self.seen.contains(nonce) {
+            return false;
+        }
+        if self.order.len() >= MAX_REPLAY_CACHE_ENTRIES
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.seen.remove(&oldest);
+        }
+        let owned = nonce.to_owned();
+        self.order.push_back(owned.clone());
+        self.seen.insert(owned);
+        true
+    }
+}
+
+static HANDOFF_REPLAY_CACHE: LazyLock<Mutex<NonceReplayCache>> =
+    LazyLock::new(|| Mutex::new(NonceReplayCache::new()));
+
+fn is_handoff_nonce_seen(nonce: &str) -> bool {
+    let cache = HANDOFF_REPLAY_CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    cache.is_seen(nonce)
+}
+
+fn record_handoff_nonce(nonce: &str) -> bool {
+    let mut cache = HANDOFF_REPLAY_CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    cache.record_if_fresh(nonce)
+}
+
+fn generate_handoff_nonce() -> Result<String, &'static str> {
+    let mut raw = [0u8; 16];
+    getrandom::fill(&mut raw).map_err(|_| "random_failed")?;
+    let mut hex = String::with_capacity(32);
+    for byte in raw {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    Ok(hex)
+}
 
 /// Kind of external payload handed off to the main macOS app.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -126,8 +193,7 @@ pub fn encode_handoff_envelope(
     url: Option<&str>,
     now_unix_secs: u64,
 ) -> Result<String, &'static str> {
-    let seq = NEXT_HANDOFF_SEQ.fetch_add(1, Ordering::Relaxed);
-    let nonce = format!("{now_unix_secs}-{seq}");
+    let nonce = generate_handoff_nonce()?;
 
     let payload = match kind {
         MacHandoffKind::Files => {
@@ -183,8 +249,8 @@ pub fn encode_handoff_envelope(
     Ok(serialized)
 }
 
-/// Parses, bounds-checks, TTL-checks, and routes a handoff JSON envelope
-/// strictly in Rust.
+/// Parses, bounds-checks, TTL-checks, replay-checks, and routes a handoff JSON
+/// envelope strictly in Rust.
 #[must_use]
 pub fn ingest_handoff_envelope(
     raw_json: &str,
@@ -238,6 +304,22 @@ pub fn ingest_handoff_envelope(
         return MacHandoffOutcome::Expired;
     }
 
+    let Some(nonce) = map.get("nonce").and_then(Value::as_str) else {
+        return MacHandoffOutcome::Rejected {
+            reason: "missing_nonce",
+            message: None,
+        };
+    };
+    if nonce.is_empty()
+        || nonce.len() > MAX_HANDOFF_NONCE_LEN
+        || !nonce.bytes().all(|b| b.is_ascii_graphic())
+    {
+        return MacHandoffOutcome::Rejected {
+            reason: "invalid_nonce",
+            message: None,
+        };
+    }
+
     let Some(kind_str) = map.get("kind").and_then(Value::as_str) else {
         return MacHandoffOutcome::Rejected {
             reason: "missing_kind",
@@ -265,15 +347,26 @@ pub fn ingest_handoff_envelope(
                     message: Some(bundle.text("sendAddFailed")),
                 };
             }
-            let raw_urls: Vec<String> = arr
-                .iter()
-                .filter_map(Value::as_str)
-                .map(ToOwned::to_owned)
-                .collect();
+            let mut raw_urls = Vec::with_capacity(arr.len());
+            for entry in arr {
+                let Some(url) = entry.as_str() else {
+                    return MacHandoffOutcome::Rejected {
+                        reason: "invalid_items",
+                        message: Some(bundle.text("sendAddFailed")),
+                    };
+                };
+                raw_urls.push(url.to_owned());
+            }
             if raw_urls.is_empty() {
                 return MacHandoffOutcome::Rejected {
                     reason: "empty_items",
                     message: Some(bundle.text("sendAddFailed")),
+                };
+            }
+            if activity.can_accept_share() && is_handoff_nonce_seen(nonce) {
+                return MacHandoffOutcome::Rejected {
+                    reason: "replayed_nonce",
+                    message: None,
                 };
             }
             let batch = validate_finder_file_urls(&raw_urls, activity, verify_on_disk, bundle);
@@ -286,6 +379,12 @@ pub fn ingest_handoff_envelope(
                 return MacHandoffOutcome::Rejected {
                     reason: "no_valid_files",
                     message: batch.notice.or_else(|| Some(bundle.text("sendAddFailed"))),
+                };
+            }
+            if !record_handoff_nonce(nonce) {
+                return MacHandoffOutcome::Rejected {
+                    reason: "replayed_nonce",
+                    message: None,
                 };
             }
             MacHandoffOutcome::OpenSendFiles { batch }
@@ -315,6 +414,12 @@ pub fn ingest_handoff_envelope(
                     message: check.too_long_message,
                 };
             }
+            if !record_handoff_nonce(nonce) {
+                return MacHandoffOutcome::Rejected {
+                    reason: "replayed_nonce",
+                    message: None,
+                };
+            }
             MacHandoffOutcome::OpenSendText {
                 text: text.to_owned(),
                 check,
@@ -332,11 +437,19 @@ pub fn ingest_handoff_envelope(
                     display_code,
                     canonical_code,
                     universal_link,
-                } => MacHandoffOutcome::OpenReceive {
-                    display_code,
-                    canonical_code,
-                    universal_link,
-                },
+                } => {
+                    if !record_handoff_nonce(nonce) {
+                        return MacHandoffOutcome::Rejected {
+                            reason: "replayed_nonce",
+                            message: None,
+                        };
+                    }
+                    MacHandoffOutcome::OpenReceive {
+                        display_code,
+                        canonical_code,
+                        universal_link,
+                    }
+                }
                 MacLinkOutcome::Busy { message } => MacHandoffOutcome::Busy { message },
                 MacLinkOutcome::Rejected => MacHandoffOutcome::Rejected {
                     reason: "invalid_url",
@@ -667,6 +780,67 @@ mod tests {
                 assert_eq!(reason, "unsupported_version");
             }
             other => panic!("expected unsupported_version, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn handoff_uses_csprng_nonces_rejects_replays_and_non_string_items() {
+        let bundle = en();
+
+        let enc1 = encode_handoff_envelope(
+            MacHandoffKind::Text,
+            &[],
+            Some("hello"),
+            None,
+            1_760_000_000,
+        )
+        .unwrap();
+        let enc2 = encode_handoff_envelope(
+            MacHandoffKind::Text,
+            &[],
+            Some("hello"),
+            None,
+            1_760_000_000,
+        )
+        .unwrap();
+        let v1: serde_json::Value = serde_json::from_str(&enc1).unwrap();
+        let v2: serde_json::Value = serde_json::from_str(&enc2).unwrap();
+        let n1 = v1["nonce"].as_str().unwrap();
+        let n2 = v2["nonce"].as_str().unwrap();
+        assert_eq!(n1.len(), 32);
+        assert!(n1.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_ne!(n1, n2);
+
+        // First idle ingest succeeds.
+        match ingest_handoff_envelope(&enc1, WindowActivity::Idle, 1_760_000_005, false, &bundle) {
+            MacHandoffOutcome::OpenSendText { text, .. } => assert_eq!(text, "hello"),
+            other => panic!("expected OpenSendText, got {other:?}"),
+        }
+
+        // Second idle ingest of the exact same envelope is rejected as a replay.
+        match ingest_handoff_envelope(&enc1, WindowActivity::Idle, 1_760_000_006, false, &bundle) {
+            MacHandoffOutcome::Rejected { reason, .. } => assert_eq!(reason, "replayed_nonce"),
+            other => panic!("expected replayed_nonce, got {other:?}"),
+        }
+
+        // Missing or malformed nonce is rejected.
+        let missing_nonce = r#"{"version":1,"created_unix_secs":1000,"kind":"url","url":"totaldrop://r/7-harbor-rocket"}"#;
+        match ingest_handoff_envelope(missing_nonce, WindowActivity::Idle, 1000, false, &bundle) {
+            MacHandoffOutcome::Rejected { reason, .. } => assert_eq!(reason, "missing_nonce"),
+            other => panic!("expected missing_nonce, got {other:?}"),
+        }
+
+        let bad_nonce = r#"{"version":1,"nonce":"not valid!","created_unix_secs":1000,"kind":"url","url":"totaldrop://r/7-harbor-rocket"}"#;
+        match ingest_handoff_envelope(bad_nonce, WindowActivity::Idle, 1000, false, &bundle) {
+            MacHandoffOutcome::Rejected { reason, .. } => assert_eq!(reason, "invalid_nonce"),
+            other => panic!("expected invalid_nonce, got {other:?}"),
+        }
+
+        // Non-string entry in items array must be rejected instead of silently dropped.
+        let bad_items = r#"{"version":1,"nonce":"deadbeef0123456789abcdef01234567","created_unix_secs":1000,"kind":"files","items":[123,"file:///Users/ada/Report.pdf"]}"#;
+        match ingest_handoff_envelope(bad_items, WindowActivity::Idle, 1000, false, &bundle) {
+            MacHandoffOutcome::Rejected { reason, .. } => assert_eq!(reason, "invalid_items"),
+            other => panic!("expected invalid_items, got {other:?}"),
         }
     }
 

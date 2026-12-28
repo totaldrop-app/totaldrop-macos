@@ -341,6 +341,52 @@ where
     catch_unwind(AssertUnwindSafe(f)).unwrap_or(FFI_ERR_INTERNAL)
 }
 
+const MAX_FFI_JSON_ARRAY_BYTES: usize = totaldrop_macos_bridge::MAX_HANDOFF_BYTES;
+const MAX_PREFERRED_LANGS_JSON_BYTES: usize = 16 * 1024;
+
+enum BoundedSliceError {
+    NullWithNonZeroLen,
+    TooLong,
+    InvalidUtf8,
+}
+
+/// Reads an explicit `(ptr, byte_len)` UTF-8 buffer strictly bounded by
+/// `max_bytes` (and `isize::MAX`) before constructing a Rust slice.
+///
+/// # Safety
+///
+/// When `byte_len > 0` and `byte_len <= max_bytes`, `ptr` must point to at
+/// least `byte_len` readable bytes valid for lifetime `'a`.
+unsafe fn read_bounded_utf8_slice<'a>(
+    ptr: *const c_char,
+    byte_len: u64,
+    max_bytes: u64,
+) -> Result<&'a str, BoundedSliceError> {
+    if ptr.is_null() {
+        return if byte_len > 0 {
+            Err(BoundedSliceError::NullWithNonZeroLen)
+        } else {
+            Ok("")
+        };
+    }
+    if byte_len == 0 {
+        return Ok("");
+    }
+    if byte_len > max_bytes {
+        return Err(BoundedSliceError::TooLong);
+    }
+    let Ok(len) = usize::try_from(byte_len) else {
+        return Err(BoundedSliceError::TooLong);
+    };
+    if len > isize::MAX as usize {
+        return Err(BoundedSliceError::TooLong);
+    }
+    // SAFETY: `ptr` is non-null, `len <= max_bytes <= isize::MAX`, and the caller
+    // guarantees at least `len` readable bytes valid for `'a`.
+    let raw_bytes = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), len) };
+    std::str::from_utf8(raw_bytes).map_err(|_| BoundedSliceError::InvalidUtf8)
+}
+
 /// Reads an optional NUL-terminated UTF-8 C string pointer.
 ///
 /// # Safety
@@ -361,7 +407,10 @@ unsafe fn read_optional_c_str<'a>(ptr: *const c_char) -> Result<Option<&'a str>,
 }
 
 fn parse_preferred_languages(raw: Option<&str>) -> Vec<String> {
-    let Some(text) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+    let Some(text) = raw
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= MAX_PREFERRED_LANGS_JSON_BYTES)
+    else {
         return vec!["en".to_owned()];
     };
     if text.starts_with('[')
@@ -369,6 +418,7 @@ fn parse_preferred_languages(raw: Option<&str>) -> Vec<String> {
     {
         let filtered: Vec<String> = parsed
             .into_iter()
+            .take(64)
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty())
             .collect();
@@ -378,6 +428,7 @@ fn parse_preferred_languages(raw: Option<&str>) -> Vec<String> {
     }
     let split: Vec<String> = text
         .split([',', ';'])
+        .take(64)
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
@@ -421,9 +472,13 @@ fn skip_reason_str(reason: &FinderSkipReason) -> &'static str {
 }
 
 fn parse_config(raw: Option<&str>) -> Result<MacTransferConfig, &'static str> {
+    const MAX_CONFIG_JSON_BYTES: usize = 16 * 1024;
     let Some(text) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(MacTransferConfig::default());
     };
+    if text.len() > MAX_CONFIG_JSON_BYTES {
+        return Err("transfer configuration JSON exceeds size limit");
+    }
     let dto: FfiTransferConfig =
         serde_json::from_str(text).map_err(|_| "invalid transfer configuration JSON")?;
     Ok(dto.into_mac_config())
@@ -690,6 +745,13 @@ pub unsafe extern "C" fn totaldrop_mac_validate_finder_urls_json(
                 "urls_json must not be null",
             );
         };
+        if urls_str.len() > MAX_FFI_JSON_ARRAY_BYTES {
+            return error_json(
+                "payload_too_large",
+                Some("sendAddFailed"),
+                "urls_json exceeds size limit",
+            );
+        }
         let raw_urls: Vec<String> = match serde_json::from_str(urls_str) {
             Ok(list) => list,
             Err(_) => {
@@ -1004,20 +1066,6 @@ pub unsafe extern "C" fn totaldrop_mac_inspect_send_text_json(
     numeric_locale: *const c_char,
 ) -> *mut c_char {
     guard_ffi_json(|| {
-        let text = if raw_text.is_null() || text_len == 0 {
-            ""
-        } else {
-            let Ok(len) = usize::try_from(text_len) else {
-                return error_json("invalid_utf8", Some("errorOther"), "text length overflow");
-            };
-            // SAFETY: Forwarded from this function's safety contract (`raw_text`
-            // is non-null and valid for `len` bytes).
-            let raw_bytes = unsafe { std::slice::from_raw_parts(raw_text.cast::<u8>(), len) };
-            match std::str::from_utf8(raw_bytes) {
-                Ok(s) => s,
-                Err(_) => return error_json("invalid_utf8", Some("errorOther"), "invalid UTF-8"),
-            }
-        };
         // SAFETY: Forwarded from this function's safety contract.
         let langs = match unsafe { read_optional_c_str(preferred_langs_json) } {
             Ok(v) => v,
@@ -1029,6 +1077,39 @@ pub unsafe extern "C" fn totaldrop_mac_inspect_send_text_json(
             Err(msg) => return error_json("invalid_utf8", Some("errorOther"), msg),
         };
         let bundle = build_bundle(langs, numeric);
+
+        // SAFETY: Forwarded from this function's safety contract (`raw_text` is
+        // valid for `text_len` bytes when `text_len <= MAX_TEXT`). Lengths above
+        // `MAX_TEXT` are reported as `too_long` without constructing a slice.
+        let text = match unsafe {
+            read_bounded_utf8_slice(raw_text, text_len, totaldrop_core::MAX_TEXT)
+        } {
+            Ok(s) => s,
+            Err(BoundedSliceError::NullWithNonZeroLen) => {
+                return error_json(
+                    "null_pointer",
+                    Some("errorOther"),
+                    "null text pointer with nonzero length",
+                );
+            }
+            Err(BoundedSliceError::TooLong) => {
+                let dto = SendTextCheckDto {
+                    ok: false,
+                    byte_len: text_len,
+                    max_bytes: totaldrop_core::MAX_TEXT,
+                    too_long: true,
+                    has_hidden_controls: false,
+                    shortened_preview: false,
+                    too_long_message: Some(bundle.format_send_text_too_long()),
+                    hidden_controls_message: None,
+                    shortened_message: None,
+                };
+                return serialize_or_error(&dto);
+            }
+            Err(BoundedSliceError::InvalidUtf8) => {
+                return error_json("invalid_utf8", Some("errorOther"), "invalid UTF-8");
+            }
+        };
         let check = inspect_send_text(text, &bundle);
         let dto = SendTextCheckDto {
             ok: check.ok,
@@ -1082,40 +1163,63 @@ pub unsafe extern "C" fn totaldrop_mac_encode_handoff_json(
             Ok(v) => v,
             Err(msg) => return error_json("invalid_utf8", Some("errorOther"), msg),
         };
-        let items: Vec<String> = match items_opt.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(raw) => match serde_json::from_str::<Vec<String>>(raw) {
-                Ok(list) => list,
-                Err(_) => {
+        let items: Vec<String> = if parsed_kind == MacHandoffKind::Files {
+            match items_opt.map(str::trim).filter(|s| !s.is_empty()) {
+                Some(raw) => {
+                    if raw.len() > MAX_FFI_JSON_ARRAY_BYTES {
+                        return serialize_or_error(&EncodedHandoffDto {
+                            ok: false,
+                            envelope_json: None,
+                            reason: Some("payload_too_large"),
+                        });
+                    }
+                    match serde_json::from_str::<Vec<String>>(raw) {
+                        Ok(list) if list.len() > totaldrop_macos_bridge::MAX_HANDOFF_ITEMS => {
+                            return serialize_or_error(&EncodedHandoffDto {
+                                ok: false,
+                                envelope_json: None,
+                                reason: Some("too_many_items"),
+                            });
+                        }
+                        Ok(list) => list,
+                        Err(_) => {
+                            return serialize_or_error(&EncodedHandoffDto {
+                                ok: false,
+                                envelope_json: None,
+                                reason: Some("invalid_items_json"),
+                            });
+                        }
+                    }
+                }
+                None => Vec::new(),
+            }
+        } else {
+            Vec::new()
+        };
+        let text_opt = if text.is_null() && text_len == 0 {
+            None
+        } else {
+            // SAFETY: Forwarded from this function's safety contract (`text` is
+            // valid for `text_len` bytes when `text_len <= MAX_TEXT`).
+            match unsafe { read_bounded_utf8_slice(text, text_len, totaldrop_core::MAX_TEXT) } {
+                Ok(s) => Some(s),
+                Err(BoundedSliceError::NullWithNonZeroLen) => {
+                    return error_json(
+                        "null_pointer",
+                        Some("errorOther"),
+                        "null text pointer with nonzero length",
+                    );
+                }
+                Err(BoundedSliceError::TooLong) => {
                     return serialize_or_error(&EncodedHandoffDto {
                         ok: false,
                         envelope_json: None,
-                        reason: Some("invalid_items_json"),
+                        reason: Some("text_too_long"),
                     });
                 }
-            },
-            None => Vec::new(),
-        };
-        let text_opt = if text.is_null() {
-            if text_len > 0 {
-                return error_json(
-                    "invalid_utf8",
-                    Some("errorOther"),
-                    "null text pointer with nonzero length",
-                );
-            }
-            None
-        } else if text_len == 0 {
-            Some("")
-        } else {
-            let Ok(len) = usize::try_from(text_len) else {
-                return error_json("invalid_utf8", Some("errorOther"), "text length overflow");
-            };
-            // SAFETY: Forwarded from this function's safety contract (`text` is
-            // non-null and valid for `len` bytes).
-            let raw_bytes = unsafe { std::slice::from_raw_parts(text.cast::<u8>(), len) };
-            match std::str::from_utf8(raw_bytes) {
-                Ok(s) => Some(s),
-                Err(_) => return error_json("invalid_utf8", Some("errorOther"), "invalid UTF-8"),
+                Err(BoundedSliceError::InvalidUtf8) => {
+                    return error_json("invalid_utf8", Some("errorOther"), "invalid UTF-8");
+                }
             }
         };
         // SAFETY: Forwarded from this function's safety contract.
@@ -1433,9 +1537,15 @@ pub unsafe extern "C" fn totaldrop_mac_session_start_send_files(
         let Ok(Some(paths_str)) = (unsafe { read_optional_c_str(paths_json) }) else {
             return 0;
         };
+        if paths_str.len() > MAX_FFI_JSON_ARRAY_BYTES {
+            return 0;
+        }
         let Ok(raw_paths) = serde_json::from_str::<Vec<String>>(paths_str) else {
             return 0;
         };
+        if raw_paths.len() > totaldrop_macos_bridge::MAX_HANDOFF_ITEMS {
+            return 0;
+        }
         let paths: Vec<PathBuf> = raw_paths
             .into_iter()
             .filter(|p| !p.trim().is_empty())
@@ -1487,21 +1597,17 @@ pub unsafe extern "C" fn totaldrop_mac_session_start_send_text(
     numeric_locale: *const c_char,
 ) -> u64 {
     guard_ffi_u64(|| {
-        if text_utf8.is_null() || text_len == 0 || text_len > totaldrop_core::MAX_TEXT {
+        if text_utf8.is_null() || text_len == 0 {
             return 0;
         }
-        let Ok(len) = usize::try_from(text_len) else {
-            return 0;
-        };
         // SAFETY: Forwarded from this function's safety contract (`text_utf8`
-        // is non-null and valid for `len` bytes).
-        let raw_bytes = unsafe { std::slice::from_raw_parts(text_utf8.cast::<u8>(), len) };
-        let Ok(raw_text) = std::str::from_utf8(raw_bytes) else {
+        // is non-null and valid for `text_len` bytes when `text_len <= MAX_TEXT`).
+        let Ok(raw_text) =
+            (unsafe { read_bounded_utf8_slice(text_utf8, text_len, totaldrop_core::MAX_TEXT) })
+        else {
             return 0;
         };
-        if raw_text.is_empty()
-            || u64::try_from(raw_text.len()).unwrap_or(u64::MAX) > totaldrop_core::MAX_TEXT
-        {
+        if raw_text.is_empty() {
             return 0;
         }
         // SAFETY: Forwarded from this function's safety contract.
@@ -2523,5 +2629,80 @@ mod tests {
         });
         assert_eq!(idle_policy["hold_wake_lock"], false);
         assert_eq!(idle_policy["confirm_on_quit"], false);
+    }
+
+    #[test]
+    fn ffi_rejects_null_nonzero_and_oversized_byte_slices_and_json_arrays() {
+        // (null, nonzero) must fail cleanly without creating a Rust slice.
+        let inspect_null = take_json(unsafe {
+            totaldrop_mac_inspect_send_text_json(
+                ptr::null(),
+                1,
+                cstr("[\"en-US\"]").as_ptr(),
+                cstr("en_US").as_ptr(),
+            )
+        });
+        assert_eq!(inspect_null["ok"], false);
+        assert_eq!(inspect_null["error"]["kind"], "null_pointer");
+
+        // Oversized length (u64::MAX) must be caught BEFORE from_raw_parts.
+        let sample = "ok";
+        let inspect_huge = take_json(unsafe {
+            totaldrop_mac_inspect_send_text_json(
+                sample.as_ptr().cast::<c_char>(),
+                u64::MAX,
+                cstr("[\"en-US\"]").as_ptr(),
+                cstr("en_US").as_ptr(),
+            )
+        });
+        assert_eq!(inspect_huge["ok"], false);
+        assert_eq!(inspect_huge["too_long"], true);
+
+        let encode_null = take_json(unsafe {
+            totaldrop_mac_encode_handoff_json(
+                cstr("text").as_ptr(),
+                ptr::null(),
+                ptr::null(),
+                1,
+                ptr::null(),
+                1_760_000_000,
+            )
+        });
+        assert_eq!(encode_null["ok"], false);
+        assert_eq!(encode_null["error"]["kind"], "null_pointer");
+
+        let encode_huge = take_json(unsafe {
+            totaldrop_mac_encode_handoff_json(
+                cstr("text").as_ptr(),
+                ptr::null(),
+                sample.as_ptr().cast::<c_char>(),
+                u64::MAX,
+                ptr::null(),
+                1_760_000_000,
+            )
+        });
+        assert_eq!(encode_huge["ok"], false);
+        assert_eq!(encode_huge["reason"], "text_too_long");
+
+        // Oversized preferred_langs JSON falls back cleanly without parsing huge payloads.
+        let huge_langs = format!("[\"{}\"]", "a".repeat(20_000));
+        let bundle = take_json(unsafe {
+            totaldrop_mac_ui_bundle_json(cstr(&huge_langs).as_ptr(), cstr("en_US").as_ptr())
+        });
+        assert_eq!(bundle["locale"], "en");
+
+        // Oversized files JSON array is rejected before serde_json parsing.
+        let huge_paths = format!("[\"{}\"]", "a".repeat(2 * 1024 * 1024 + 64));
+        assert_eq!(
+            unsafe {
+                totaldrop_mac_session_start_send_files(
+                    cstr(&huge_paths).as_ptr(),
+                    ptr::null(),
+                    cstr("[\"en-US\"]").as_ptr(),
+                    cstr("en_US").as_ptr(),
+                )
+            },
+            0
+        );
     }
 }

@@ -250,12 +250,18 @@ struct EventQueue {
     overflowed: bool,
 }
 
+const MAX_ACTIVE_SESSIONS: usize = 64;
+
+struct PendingOfferDecision {
+    tx: oneshot::Sender<OfferDecision>,
+    is_text: bool,
+}
+
 struct SessionEntry {
     stop: MacStopHandle,
     error_other_headline: String,
     events: Mutex<EventQueue>,
-    pending_decision: Mutex<Option<oneshot::Sender<OfferDecision>>>,
-    pending_is_text: Mutex<Option<bool>>,
+    pending_decision: Mutex<Option<PendingOfferDecision>>,
     task: Mutex<Option<(tokio::task::JoinHandle<()>, tokio::task::AbortHandle)>>,
 }
 
@@ -269,7 +275,6 @@ impl SessionEntry {
                 overflowed: false,
             }),
             pending_decision: Mutex::new(None),
-            pending_is_text: Mutex::new(None),
             task: Mutex::new(None),
         })
     }
@@ -345,26 +350,44 @@ impl SessionEntry {
     }
 
     fn set_pending_decision(&self, tx: oneshot::Sender<OfferDecision>, is_text: bool) {
-        *lock_recover(&self.pending_is_text) = Some(is_text);
-        *lock_recover(&self.pending_decision) = Some(tx);
+        let mut slot = lock_recover(&self.pending_decision);
+        if self.stop.is_cancelled() {
+            *slot = None;
+            return;
+        }
+        *slot = Some(PendingOfferDecision { tx, is_text });
     }
 
     fn clear_pending_decision(&self) {
         *lock_recover(&self.pending_decision) = None;
-        *lock_recover(&self.pending_is_text) = None;
     }
 
-    fn take_pending_decision(&self) -> Option<(oneshot::Sender<OfferDecision>, bool)> {
-        let tx = lock_recover(&self.pending_decision).take()?;
-        let is_text = lock_recover(&self.pending_is_text).take().unwrap_or(false);
-        Some((tx, is_text))
+    fn peek_pending_is_text(&self) -> Option<bool> {
+        let slot = lock_recover(&self.pending_decision);
+        if self.stop.is_cancelled() {
+            return None;
+        }
+        slot.as_ref().map(|pending| pending.is_text)
+    }
+
+    fn take_pending_decision(&self) -> Option<PendingOfferDecision> {
+        let mut slot = lock_recover(&self.pending_decision);
+        if self.stop.is_cancelled() {
+            *slot = None;
+            return None;
+        }
+        slot.take()
     }
 }
 
-fn register_session(entry: Arc<SessionEntry>) -> u64 {
+fn register_session(entry: Arc<SessionEntry>) -> Option<u64> {
+    let mut sessions = lock_recover(&SESSIONS);
+    if sessions.len() >= MAX_ACTIVE_SESSIONS {
+        return None;
+    }
     let id = NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed);
-    lock_recover(&SESSIONS).insert(id, entry);
-    id
+    sessions.insert(id, entry);
+    Some(id)
 }
 
 fn lookup_session(handle: u64) -> Option<Arc<SessionEntry>> {
@@ -419,7 +442,9 @@ pub(crate) fn start_send_files(
     bundle: MacLocalizationBundle,
 ) -> u64 {
     let entry = SessionEntry::new(bundle.text("errorOther"));
-    let handle = register_session(Arc::clone(&entry));
+    let Some(handle) = register_session(Arc::clone(&entry)) else {
+        return 0;
+    };
     let bundle = Arc::new(bundle);
     let task_entry = Arc::clone(&entry);
     let task_bundle = Arc::clone(&bundle);
@@ -443,7 +468,9 @@ pub(crate) fn start_send_text(
     bundle: MacLocalizationBundle,
 ) -> u64 {
     let entry = SessionEntry::new(bundle.text("errorOther"));
-    let handle = register_session(Arc::clone(&entry));
+    let Some(handle) = register_session(Arc::clone(&entry)) else {
+        return 0;
+    };
     let bundle = Arc::new(bundle);
     let task_entry = Arc::clone(&entry);
     let task_bundle = Arc::clone(&bundle);
@@ -460,8 +487,8 @@ pub(crate) fn start_send_text(
         let opts = config.send_options();
         let prepared = tokio::select! {
             biased;
-            res = PreparedSend::text(&opts, &text, TEXT_FILE) => res,
             () = task_entry.stop.as_core_stop().stopped() => Err(CoreError::Stopped),
+            res = PreparedSend::text(&opts, &text, TEXT_FILE) => res,
         };
         let prepared = match prepared {
             Ok(p) => p,
@@ -540,7 +567,9 @@ pub(crate) fn start_receive(
     bundle: MacLocalizationBundle,
 ) -> u64 {
     let entry = SessionEntry::new(bundle.text("errorOther"));
-    let handle = register_session(Arc::clone(&entry));
+    let Some(handle) = register_session(Arc::clone(&entry)) else {
+        return 0;
+    };
     let bundle = Arc::new(bundle);
     let task_entry = Arc::clone(&entry);
     let task_bundle = Arc::clone(&bundle);
@@ -580,8 +609,8 @@ pub(crate) fn start_receive(
 
         let wait_outcome = tokio::select! {
             biased;
-            res = rx => OfferWaitOutcome::Decision(res.ok()),
             () = task_entry.stop.as_core_stop().stopped() => OfferWaitOutcome::Decision(None),
+            res = rx => OfferWaitOutcome::Decision(res.ok()),
             err = offer.closed() => OfferWaitOutcome::PeerClosed(err),
         };
         task_entry.clear_pending_decision();
@@ -753,7 +782,7 @@ pub(crate) fn accept_offer(handle: u64, dest_dir: Option<PathBuf>) -> i32 {
     let Some(entry) = lookup_session(handle) else {
         return FFI_ERR_INVALID_HANDLE;
     };
-    let Some(is_text) = *lock_recover(&entry.pending_is_text) else {
+    let Some(is_text) = entry.peek_pending_is_text() else {
         return FFI_ERR_INVALID_STATE;
     };
     if !is_text {
@@ -768,10 +797,13 @@ pub(crate) fn accept_offer(handle: u64, dest_dir: Option<PathBuf>) -> i32 {
             return FFI_ERR_INVALID_ARG;
         }
     }
-    let Some((tx, _)) = entry.take_pending_decision() else {
+    let Some(pending) = entry.take_pending_decision() else {
         return FFI_ERR_INVALID_STATE;
     };
-    match tx.send(OfferDecision::Accept { dest_dir }) {
+    if pending.is_text != is_text {
+        return FFI_ERR_INVALID_STATE;
+    }
+    match pending.tx.send(OfferDecision::Accept { dest_dir }) {
         Ok(()) => FFI_OK,
         Err(_) => FFI_ERR_INVALID_STATE,
     }
@@ -781,10 +813,10 @@ pub(crate) fn decline_offer(handle: u64) -> i32 {
     let Some(entry) = lookup_session(handle) else {
         return FFI_ERR_INVALID_HANDLE;
     };
-    let Some((tx, _)) = entry.take_pending_decision() else {
+    let Some(pending) = entry.take_pending_decision() else {
         return FFI_ERR_INVALID_STATE;
     };
-    match tx.send(OfferDecision::Decline) {
+    match pending.tx.send(OfferDecision::Decline) {
         Ok(()) => FFI_OK,
         Err(_) => FFI_ERR_INVALID_STATE,
     }
@@ -943,7 +975,7 @@ mod tests {
         ));
         let expected_headline = bundle.text("errorOther");
         let entry = SessionEntry::new(expected_headline.clone());
-        let handle = register_session(Arc::clone(&entry));
+        let handle = register_session(Arc::clone(&entry)).unwrap();
 
         spawn_monitored_session(&entry, Arc::clone(&bundle), async move {
             panic!("simulated background task panic");
@@ -1004,7 +1036,7 @@ mod tests {
             None,
         ));
         let entry = SessionEntry::new(bundle.text("errorOther"));
-        let handle = register_session(Arc::clone(&entry));
+        let handle = register_session(Arc::clone(&entry)).unwrap();
         let cleaned = Arc::new(std::sync::atomic::AtomicBool::new(false));
         struct CleanFlag(Arc<std::sync::atomic::AtomicBool>);
         impl Drop for CleanFlag {
@@ -1028,5 +1060,25 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         assert!(cleaned.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[test]
+    fn stopped_session_rejects_pending_decision_accept_and_decline() {
+        let entry = SessionEntry::new("error".to_owned());
+        let handle = register_session(Arc::clone(&entry)).unwrap();
+        let (tx, _rx) = oneshot::channel::<OfferDecision>();
+        entry.set_pending_decision(tx, true);
+        assert_eq!(entry.peek_pending_is_text(), Some(true));
+
+        entry.stop.cancel();
+        assert_eq!(entry.peek_pending_is_text(), None);
+        assert_eq!(accept_offer(handle, None), FFI_ERR_INVALID_STATE);
+        assert_eq!(decline_offer(handle), FFI_ERR_INVALID_STATE);
+
+        // Setting a new pending decision on an already-stopped session is ignored.
+        let (tx2, _rx2) = oneshot::channel::<OfferDecision>();
+        entry.set_pending_decision(tx2, false);
+        assert_eq!(entry.peek_pending_is_text(), None);
+        let _ = destroy_session(handle);
     }
 }

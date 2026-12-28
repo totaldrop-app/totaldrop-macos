@@ -1875,4 +1875,52 @@ struct LinkAndShareTests {
         }
         #expect(model.transientBanner == model.t("sendAddFailed", fallback: "The files could not be added."))
     }
+
+    @Test("LiveRustMacBridge rejects interior NUL bytes before C-string FFI calls")
+    func bridgeRejectsInteriorNulCStringArguments() {
+        let bridge = LiveRustMacBridge()
+        let config = RustTransferConfig(
+            server: "wss://rendezvous.totaldrop.app/v0/ws",
+            relay: "wss://relay.totaldrop.app/v0/relay",
+            stun: "stun.cloudflare.com:3478",
+            privacyMode: false,
+            strongerCode: false
+        )
+
+        #expect(
+            bridge.handleURL(
+                rawURL: "totaldrop://r/7-harbor-rocket\0extra",
+                activity: "idle",
+                preferredLanguages: ["en-US"],
+                numericLocale: "en_US"
+            ) == nil
+        )
+        #expect(bridge.extractClipboardCode("7-harbor-rocket\0trailing") == nil)
+        #expect(
+            bridge.validateDestination(
+                "/tmp/valid\0/../../etc",
+                preferredLanguages: ["en-US"],
+                numericLocale: "en_US"
+            ) == nil
+        )
+        #expect(bridge.sanitizeFilename("report.pdf\0.app") == nil)
+        #expect(bridge.sanitizeText("hello\0world") == nil)
+        #expect(
+            bridge.startReceive(
+                codeOrLink: "7-harbor-rocket\0extra",
+                config: config,
+                preferredLanguages: ["en-US"],
+                numericLocale: "en_US"
+            ) == 0
+        )
+        #expect(bridge.acceptOffer(handle: 1, destDir: "/tmp/ok\0bad") == -5)
+        // Byte-slice text inspection intentionally preserves interior NULs for hidden-control detection.
+        let inspected = bridge.inspectSendText(
+            "A\0B",
+            preferredLanguages: ["en-US"],
+            numericLocale: "en_US"
+        )
+        #expect(inspected?.ok == true)
+        #expect(inspected?.hasHiddenControls == true)
+    }
 }
