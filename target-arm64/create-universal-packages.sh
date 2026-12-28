@@ -89,9 +89,9 @@ create_dmg_with_retry() {
       HDIUTIL_LOG_FILE=""
       return 0
     fi
-    cat "${HDIUTIL_LOG_FILE}" >&2
+    cat "${HDIUTIL_LOG_FILE}" >&2 || true
     if [[ "${attempt}" -lt "${max_attempts}" ]] && LC_ALL=C grep -Fqi "Resource busy" "${HDIUTIL_LOG_FILE}"; then
-      echo "==> [${label}] hdiutil create hit 'Resource busy' (attempt ${attempt}/${max_attempts}); retrying in ${delay_seconds}s" >&2
+      echo "==> [${label}] hdiutil create hit 'Resource busy' (attempt ${attempt}/${max_attempts}); retrying in ${delay_seconds}s" >&2 || true
       rm -f "${dmg_path}"
       if [[ "${delay_seconds}" -gt 0 ]]; then
         sleep "${delay_seconds}" &
@@ -103,6 +103,7 @@ create_dmg_with_retry() {
       delay_seconds=$((delay_seconds * 2))
       continue
     fi
+    rm -f "${dmg_path}"
     rm -f "${HDIUTIL_LOG_FILE}"
     HDIUTIL_LOG_FILE=""
     return "${rc}"
