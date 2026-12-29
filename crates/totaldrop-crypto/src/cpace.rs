@@ -213,9 +213,7 @@ impl Cpace {
 
 /// ISK = SHA-512(lv_cat(DSI_ISK, sid, K) || transcript_ir(Ya, ADa, Yb, ADb)).
 fn isk_ir(sid: &[u8], k: &[u8], ya: &[u8], ada: &[u8], yb: &[u8], adb: &[u8]) -> Isk {
-    let mut input = lv_cat(&[DSI_ISK, sid, k]);
-    input.extend_from_slice(&lv_cat(&[ya, ada]));
-    input.extend_from_slice(&lv_cat(&[yb, adb]));
+    let mut input = lv_cat(&[DSI_ISK, sid, k, ya, ada, yb, adb]);
     let digest = Sha512::digest(&input);
     input.zeroize();
     let mut out = [0u8; 64];

@@ -1534,8 +1534,10 @@ async fn receive_stream(
     }
 }
 
-/// Create a new private file (`0600` on Unix) without clobbering any existing
-/// path.
+/// Creates a staging `.part` or `check_destination` probe file exclusively with owner-only
+/// `0o600` permissions on Unix. Placed files intentionally retain `0o600` (consistent with
+/// open PR `totaldrop#1005`) so received transfers are not readable by other local accounts
+/// in shared folders.
 fn create_private_file(path: &Path) -> std::io::Result<std::fs::File> {
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
@@ -3661,6 +3663,17 @@ mod tests {
 
         let err = create_private_file(&part).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+
+        let placed = place_no_clobber(&part, &dir, "received.txt").unwrap();
+        let placed_mode = std::fs::symlink_metadata(&placed)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            placed_mode, 0o600,
+            "expected 0600 placed permissions, got {placed_mode:o}"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

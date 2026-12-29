@@ -20,3 +20,8 @@ As of upstream `totaldrop#966` (`f97a11e999cf035ea866dd17738b82c3a65db8a8`), thi
 - Post-drain stop-linger helpers (`linger_or_wait`, `spawn_stop_linger`, `finish_lingering_stops` in `src/lib.rs`, `Fallback::lingers` in `src/path.rs`).
 
 This list is intentionally partial: the remaining differing files (`error.rs`, `pairing.rs`, `portmap.rs`, `relay.rs`, `rendezvous.rs`, `secure.rs`, `transport.rs`) have not been audited line-by-line here. Full upstream crate resync should reconcile `src/` together (alongside sibling vendored crates) rather than cherry-picking individual functions.
+
+## Local macOS Changes Pending Upstream Sync (`totaldrop-macos#59`)
+
+- `src/transfer.rs`: `create_private_file` creates staging `.part` and `check_destination` probe files with owner-only `0o600` permissions on Unix, and placed files intentionally retain `0o600` (aligning with open PR `totaldrop#1005`); `place_no_clobber_with` treats `ErrorKind::NotFound` on temporary-file removal as success and avoids pathname rollback of `candidate` (note: `totaldrop#1005` instead uses inode-checked rollback).
+- `src/pairing.rs`, `src/rendezvous.rs`, `src/secure.rs`: `Zeroizing` wrappers, `Drop` zeroization, and removal of `Copy` on `Allocation` (reconcile against upstream `totaldrop-core#46` on next sync).
