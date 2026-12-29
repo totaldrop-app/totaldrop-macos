@@ -33,6 +33,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import xml.etree.ElementTree as ET
 import xml.parsers.expat as expat
 from pathlib import Path
 
@@ -915,7 +916,7 @@ def run_self_test() -> None:
             repo / "target-arm64/PrivacyInfo.xcprivacy",
             app / "Contents" / "Resources" / "PrivacyInfo.xcprivacy",
         )
-        (ext_root / "Contents" / "Resources").mkdir(parents=True)
+        (ext_root / "Contents" / "Resources").mkdir(parents=True, exist_ok=True)
         shutil.copyfile(
             repo / "target-arm64/PrivacyInfo.xcprivacy",
             ext_root / "Contents" / "Resources" / "PrivacyInfo.xcprivacy",
