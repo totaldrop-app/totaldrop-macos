@@ -33,14 +33,158 @@ import struct
 import subprocess
 import sys
 import tempfile
-import xml.etree.ElementTree as ET
+import xml.parsers.expat as expat
 from pathlib import Path
 
+MAX_PRIVACY_MANIFEST_BYTES = 1_048_576
+MAX_PRIVACY_XML_DEPTH = 16
+ALLOWED_PRIVACY_XML_TAGS: frozenset[str] = frozenset(
+    {"plist", "dict", "array", "key", "string", "true", "false"}
+)
+EXPECTED_PRIVACY_TOP_KEYS: frozenset[str] = frozenset(
+    {
+        "NSPrivacyTracking",
+        "NSPrivacyTrackingDomains",
+        "NSPrivacyCollectedDataTypes",
+        "NSPrivacyAccessedAPITypes",
+    }
+)
+EXPECTED_PRIVACY_ENTRY_KEYS: frozenset[str] = frozenset(
+    {
+        "NSPrivacyAccessedAPIType",
+        "NSPrivacyAccessedAPITypeReasons",
+    }
+)
 EXPECTED_PRIVACY_API_REASONS: dict[str, frozenset[str]] = {
     "NSPrivacyAccessedAPICategoryUserDefaults": frozenset({"CA92.1"}),
-    "NSPrivacyAccessedAPICategoryFileTimestamp": frozenset({"C617.1", "0A2A.1"}),
+    "NSPrivacyAccessedAPICategoryFileTimestamp": frozenset({"C617.1", "3B52.1"}),
     "NSPrivacyAccessedAPICategorySystemBootTime": frozenset({"35F9.1"}),
 }
+
+
+class _NoDupDict(dict):
+    """dict subclass rejecting duplicate keys even if produced by plistlib."""
+
+    def __setitem__(self, key, value) -> None:
+        if key in self:
+            raise ValueError(f"duplicate plist key: {key!r}")
+        super().__setitem__(key, value)
+
+
+def _validate_strict_xml_plist(raw: bytes, label: str) -> None:
+    if raw.startswith(b"\xef\xbb\xbf"):
+        raise ValueError(f"{label}: PrivacyInfo.xcprivacy must not start with a UTF-8 BOM")
+    if raw.startswith(b"bplist"):
+        raise ValueError(f"{label}: PrivacyInfo.xcprivacy must be XML plist, not binary plist")
+    try:
+        raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"{label}: PrivacyInfo.xcprivacy is not valid UTF-8 ({exc})") from exc
+
+    # Explicit stack entries: [tag, child_count, expect_value_in_dict, seen_keys_set, text_buf]
+    stack: list[list] = []
+    root_seen = False
+
+    def _reject(msg: str) -> None:
+        raise ValueError(f"{label}: PrivacyInfo.xcprivacy {msg}")
+
+    def _on_doctype(_name, _sysid, _pubid, has_internal_subset) -> None:
+        if has_internal_subset:
+            _reject("internal DTD subset is forbidden")
+
+    def _on_entity(*_args) -> None:
+        _reject("XML entity declarations are forbidden")
+
+    def _on_pi(target, _data) -> None:
+        _reject(f"processing instruction <?{target}?> is forbidden")
+
+    def _on_cdata() -> None:
+        _reject("CDATA sections are forbidden")
+
+    def _on_start(name: str, attrs: dict[str, str]) -> None:
+        nonlocal root_seen
+        if ":" in name or name not in ALLOWED_PRIVACY_XML_TAGS:
+            _reject(f"disallowed XML tag <{name}>")
+        if len(stack) >= MAX_PRIVACY_XML_DEPTH:
+            _reject(f"XML nesting exceeds maximum depth {MAX_PRIVACY_XML_DEPTH}")
+        if name == "plist":
+            if stack or root_seen:
+                _reject("<plist> must be the single root element")
+            if attrs != {"version": "1.0"}:
+                _reject("<plist> must have exactly version='1.0'")
+            root_seen = True
+        else:
+            if not stack:
+                _reject(f"root element must be <plist>, got <{name}>")
+            if attrs:
+                _reject(f"unexpected attributes on <{name}>")
+            parent = stack[-1]
+            ptag = parent[0]
+            if ptag == "plist":
+                if name != "dict" or parent[1] > 0:
+                    _reject("<plist> must contain exactly one <dict> child")
+                parent[1] += 1
+            elif ptag == "dict":
+                if not parent[2]:
+                    if name != "key":
+                        _reject(f"expected <key> inside <dict>, got <{name}>")
+                    parent[2] = True
+                else:
+                    if name == "key":
+                        _reject("expected value element after <key>, got <key>")
+                    parent[2] = False
+                parent[1] += 1
+            elif ptag == "array":
+                if name == "key":
+                    _reject("<key> is not allowed inside <array>")
+                parent[1] += 1
+            else:
+                _reject(f"child element <{name}> is forbidden inside <{ptag}>")
+        stack.append([name, 0, False, set(), []])
+
+    def _on_data(chunk: str) -> None:
+        if not stack:
+            if chunk.strip():
+                _reject("unexpected text outside <plist>")
+            return
+        cur = stack[-1]
+        if cur[0] in ("key", "string"):
+            cur[4].append(chunk)
+        elif chunk.strip():
+            _reject(f"unexpected character data inside <{cur[0]}>")
+
+    def _on_end(name: str) -> None:
+        if not stack or stack[-1][0] != name:
+            _reject(f"mismatched closing tag </{name}>")
+        cur = stack.pop()
+        if name == "plist" and cur[1] != 1:
+            _reject("<plist> must contain exactly one <dict> child")
+        elif name == "dict" and cur[2]:
+            _reject("<dict> has trailing <key> without value")
+        elif name == "key":
+            key_text = "".join(cur[4])
+            if not key_text:
+                _reject("empty <key> is forbidden")
+            parent_keys = stack[-1][3]
+            if key_text in parent_keys:
+                _reject(f"duplicate <key> {key_text!r}")
+            parent_keys.add(key_text)
+
+    parser = expat.ParserCreate(encoding="UTF-8", namespace_separator=None)
+    parser.SetParamEntityParsing(expat.XML_PARAM_ENTITY_PARSING_NEVER)
+    parser.StartDoctypeDeclHandler = _on_doctype
+    parser.EntityDeclHandler = _on_entity
+    parser.ProcessingInstructionHandler = _on_pi
+    parser.StartCdataSectionHandler = _on_cdata
+    parser.StartElementHandler = _on_start
+    parser.CharacterDataHandler = _on_data
+    parser.EndElementHandler = _on_end
+    try:
+        parser.Parse(raw, True)
+    except expat.ExpatError as exc:
+        raise ValueError(f"{label}: invalid XML in PrivacyInfo.xcprivacy ({exc})") from exc
+    if not root_seen or stack:
+        raise ValueError(f"{label}: incomplete XML plist in PrivacyInfo.xcprivacy")
 
 
 def verify_privacy_manifest(manifest_path: Path, label: str) -> None:
@@ -61,22 +205,31 @@ def verify_privacy_manifest(manifest_path: Path, label: str) -> None:
             )
         with os.fdopen(fd, "rb") as fh:
             fd = -1
-            raw = fh.read()
+            raw = fh.read(MAX_PRIVACY_MANIFEST_BYTES + 1)
     finally:
         if fd >= 0:
             os.close(fd)
     if not raw:
         raise ValueError(f"empty PrivacyInfo.xcprivacy for {label}: {manifest_path}")
+    if len(raw) > MAX_PRIVACY_MANIFEST_BYTES:
+        raise ValueError(f"{label}: PrivacyInfo.xcprivacy exceeds {MAX_PRIVACY_MANIFEST_BYTES} bytes")
+    _validate_strict_xml_plist(raw, label)
     try:
-        ET.fromstring(raw)
-    except ET.ParseError as exc:
-        raise ValueError(f"{label}: invalid XML in PrivacyInfo.xcprivacy ({exc})") from exc
-    try:
-        data = plistlib.loads(raw)
-    except (plistlib.InvalidFileException, ET.ParseError, ValueError) as exc:
+        data = plistlib.loads(raw, fmt=plistlib.FMT_XML, dict_type=_NoDupDict)
+    except (plistlib.InvalidFileException, ValueError, expat.ExpatError, IndexError) as exc:
         raise ValueError(f"{label}: invalid plist in PrivacyInfo.xcprivacy ({exc})") from exc
     if not isinstance(data, dict):
         raise ValueError(f"{label}: PrivacyInfo.xcprivacy root must be a dict")
+    unexpected_top = sorted(set(data) - EXPECTED_PRIVACY_TOP_KEYS)
+    if unexpected_top:
+        raise ValueError(
+            f"{label}: PrivacyInfo.xcprivacy contains unexpected top-level key(s): {', '.join(unexpected_top)}"
+        )
+    missing_top = sorted(EXPECTED_PRIVACY_TOP_KEYS - set(data))
+    if missing_top:
+        raise ValueError(
+            f"{label}: PrivacyInfo.xcprivacy missing top-level key(s): {', '.join(missing_top)}"
+        )
     tracking = data.get("NSPrivacyTracking")
     if not isinstance(tracking, bool) or tracking is not False:
         raise ValueError(f"{label}: NSPrivacyTracking must be boolean false")
@@ -93,6 +246,11 @@ def verify_privacy_manifest(manifest_path: Path, label: str) -> None:
     for idx, item in enumerate(apis):
         if not isinstance(item, dict):
             raise ValueError(f"{label}: NSPrivacyAccessedAPITypes[{idx}] must be a dict")
+        unexpected_entry = sorted(set(item) - EXPECTED_PRIVACY_ENTRY_KEYS)
+        if unexpected_entry:
+            raise ValueError(
+                f"{label}: NSPrivacyAccessedAPITypes[{idx}] contains unexpected key(s): {', '.join(unexpected_entry)}"
+            )
         api_type = item.get("NSPrivacyAccessedAPIType")
         if not isinstance(api_type, str) or not api_type:
             raise ValueError(
@@ -797,20 +955,24 @@ def run_self_test() -> None:
                 pass
             else:
                 raise AssertionError(f"expected NSPrivacyTracking=true for {label} to fail")
-            target_privacy.write_bytes(orig_privacy.replace(b"<string>0A2A.1</string>", b"", 1))
+            target_privacy.write_bytes(orig_privacy.replace(b"<string>3B52.1</string>", b"", 1))
             try:
                 verify_privacy_manifest(target_privacy, label)
-            except ValueError:
-                pass
+            except ValueError as exc:
+                if "3B52.1" not in str(exc):
+                    raise AssertionError(f"expected missing 3B52.1 error, got {exc}") from exc
             else:
-                raise AssertionError(f"expected missing 0A2A.1 reason for {label} to fail")
+                raise AssertionError(f"expected missing 3B52.1 reason for {label} to fail")
 
-            def _assert_rejected(case_name: str, payload: bytes) -> None:
+            def _assert_rejected(case_name: str, payload: bytes, expected_substr: str) -> None:
                 target_privacy.write_bytes(payload)
                 try:
                     verify_privacy_manifest(target_privacy, label)
-                except ValueError:
-                    pass
+                except ValueError as exc:
+                    if expected_substr not in str(exc):
+                        raise AssertionError(
+                            f"{case_name} for {label}: expected {expected_substr!r} in {exc!r}"
+                        ) from exc
                 else:
                     raise AssertionError(f"expected {case_name} for {label} to fail")
 
@@ -824,6 +986,7 @@ def run_self_test() -> None:
                 _mutate(
                     lambda d: d["NSPrivacyAccessedAPITypes"][2]["NSPrivacyAccessedAPITypeReasons"].append("BOGUS.99")
                 ),
+                "unexpected BOGUS.99",
             )
             _assert_rejected(
                 "unexpected DiskSpace category",
@@ -835,6 +998,7 @@ def run_self_test() -> None:
                         }
                     )
                 ),
+                "unexpected API type",
             )
             _assert_rejected(
                 "duplicate API dict overwrite",
@@ -847,20 +1011,24 @@ def run_self_test() -> None:
                         },
                     )
                 ),
+                "duplicate NSPrivacyAccessedAPIType",
             )
             _assert_rejected(
                 "non-dict entry in NSPrivacyAccessedAPITypes",
                 _mutate(lambda d: d["NSPrivacyAccessedAPITypes"].append("junk")),
+                "must be a dict",
             )
             _assert_rejected(
                 "non-string element in reasons",
                 _mutate(
                     lambda d: d["NSPrivacyAccessedAPITypes"][2]["NSPrivacyAccessedAPITypeReasons"].append(1)
                 ),
+                "disallowed XML tag <integer>",
             )
             _assert_rejected(
                 "integer instead of reasons list",
                 _mutate(lambda d: d["NSPrivacyAccessedAPITypes"][2].__setitem__("NSPrivacyAccessedAPITypeReasons", 123)),
+                "disallowed XML tag <integer>",
             )
             _assert_rejected(
                 "dict instead of reasons list",
@@ -869,20 +1037,142 @@ def run_self_test() -> None:
                         "NSPrivacyAccessedAPITypeReasons", {"35F9.1": True}
                     )
                 ),
+                "must be a list",
             )
             _assert_rejected(
                 "duplicate reason code",
                 _mutate(
                     lambda d: d["NSPrivacyAccessedAPITypes"][2]["NSPrivacyAccessedAPITypeReasons"].append("35F9.1")
                 ),
+                "duplicate NSPrivacyAccessedAPITypeReasons",
             )
             _assert_rejected(
                 "integer NSPrivacyTracking",
                 _mutate(lambda d: d.__setitem__("NSPrivacyTracking", 0)),
+                "disallowed XML tag <integer>",
             )
             _assert_rejected(
-                "invalid XML plist",
+                "invalid XML tag plist",
                 b"<?xml version='1.0'?><plist version='1.0'><notadict/></plist>",
+                "disallowed XML tag <notadict>",
+            )
+            _assert_rejected(
+                "malformed XML syntax",
+                b"<?xml version='1.0'?><plist version='1.0'><dict>",
+                "invalid XML",
+            )
+            _assert_rejected(
+                "binary plist bplist00",
+                b"bplist00\x00\x01\x02",
+                "not binary plist",
+            )
+            _assert_rejected(
+                "invalid UTF-8 bytes",
+                b"<?xml version='1.0'?><plist version='1.0'><dict>\xff</dict></plist>",
+                "not valid UTF-8",
+            )
+            _assert_rejected(
+                "UTF-8 BOM",
+                b"\xef\xbb\xbf" + orig_privacy,
+                "UTF-8 BOM",
+            )
+            _assert_rejected(
+                "xmlns namespace bypass",
+                orig_privacy.replace(b"<dict>", b'<dict xmlns="urn:x">', 1),
+                "unexpected attributes on <dict>",
+            )
+            _assert_rejected(
+                "prefixed namespace tag",
+                b"<?xml version='1.0'?><plist version='1.0'><p:dict xmlns:p='urn:x'><key>a</key><false/></p:dict></plist>",
+                "disallowed XML tag <p:dict>",
+            )
+            _assert_rejected(
+                "mixed content inside key",
+                orig_privacy.replace(
+                    b"<key>NSPrivacyTracking</key>",
+                    b"<key>decoy<true/>NSPrivacyTracking</key>",
+                    1,
+                ),
+                "child element <true> is forbidden inside <key>",
+            )
+            _assert_rejected(
+                "mixed content inside string",
+                orig_privacy.replace(
+                    b"<string>CA92.1</string>",
+                    b"<string>EVIL<true/>CA92.1</string>",
+                    1,
+                ),
+                "child element <true> is forbidden inside <string>",
+            )
+            _assert_rejected(
+                "internal DTD entity expansion",
+                b"<?xml version='1.0'?><!DOCTYPE plist [<!ENTITY a 'x'>]><plist version='1.0'><dict/></plist>",
+                "internal DTD subset is forbidden",
+            )
+            _assert_rejected(
+                "false with text body",
+                orig_privacy.replace(b"<false/>", b"<false>true</false>", 1),
+                "unexpected character data inside <false>",
+            )
+            _assert_rejected(
+                "multiple dict children under plist",
+                orig_privacy.replace(b"</plist>", b"<dict/></plist>", 1),
+                "exactly one <dict> child",
+            )
+            _assert_rejected(
+                "CDATA inside string",
+                orig_privacy.replace(
+                    b"<string>CA92.1</string>",
+                    b"<string><![CDATA[CA92.1]]></string>",
+                    1,
+                ),
+                "CDATA sections are forbidden",
+            )
+            _assert_rejected(
+                "processing instruction inside plist",
+                orig_privacy.replace(b"<dict>", b"<?evil x?><dict>", 1),
+                "processing instruction",
+            )
+            _assert_rejected(
+                "deeply nested arrays",
+                b"<?xml version='1.0'?><plist version='1.0'><dict><key>a</key>"
+                + (b"<array>" * 25)
+                + (b"</array>" * 25)
+                + b"</dict></plist>",
+                "maximum depth",
+            )
+            _assert_rejected(
+                "duplicate top-level XML key",
+                orig_privacy.replace(
+                    b"<key>NSPrivacyTracking</key>\n  <false/>",
+                    b"<key>NSPrivacyTracking</key>\n  <true/>\n  <key>NSPrivacyTracking</key>\n  <false/>",
+                    1,
+                ),
+                "duplicate <key> 'NSPrivacyTracking'",
+            )
+            _assert_rejected(
+                "duplicate nested XML key",
+                orig_privacy.replace(
+                    b"<key>NSPrivacyAccessedAPIType</key>\n      <string>NSPrivacyAccessedAPICategoryUserDefaults</string>",
+                    b"<key>NSPrivacyAccessedAPIType</key>\n      <string>BOGUS</string>\n      <key>NSPrivacyAccessedAPIType</key>\n      <string>NSPrivacyAccessedAPICategoryUserDefaults</string>",
+                    1,
+                ),
+                "duplicate <key> 'NSPrivacyAccessedAPIType'",
+            )
+            _assert_rejected(
+                "unexpected top-level key",
+                _mutate(lambda d: d.__setitem__("NSPrivacyUnexpectedExtra", True)),
+                "unexpected top-level key",
+            )
+            _assert_rejected(
+                "unexpected API entry key",
+                _mutate(lambda d: d["NSPrivacyAccessedAPITypes"][0].__setitem__("ExtraKey", "x")),
+                "unexpected key(s): ExtraKey",
+            )
+            _assert_rejected(
+                "odd dict child count",
+                b"<?xml version='1.0'?><plist version='1.0'><dict><key>NSPrivacyTracking</key></dict></plist>",
+                "trailing <key>",
             )
 
             symlink_target = tmp_path / f"valid-privacy-{label}.xcprivacy"
