@@ -342,7 +342,28 @@ where
 }
 
 const MAX_FFI_JSON_ARRAY_BYTES: usize = totaldrop_macos_bridge::MAX_HANDOFF_BYTES;
+const MAX_FFI_URLS_JSON_BYTES: usize = 32 * 1024 * 1024;
+const MAX_FFI_PATHS_JSON_BYTES: usize = 64 * 1024 * 1024;
 const MAX_PREFERRED_LANGS_JSON_BYTES: usize = 16 * 1024;
+
+fn parse_send_file_paths(paths_str: &str) -> Option<Vec<PathBuf>> {
+    if paths_str.len() > MAX_FFI_PATHS_JSON_BYTES {
+        return None;
+    }
+    let raw_paths = serde_json::from_str::<Vec<String>>(paths_str).ok()?;
+    if raw_paths.len() > totaldrop_proto::limits::MAX_ENTRIES {
+        return None;
+    }
+    let paths: Vec<PathBuf> = raw_paths
+        .into_iter()
+        .filter(|p| !p.trim().is_empty())
+        .map(PathBuf::from)
+        .collect();
+    if paths.is_empty() {
+        return None;
+    }
+    Some(paths)
+}
 
 enum BoundedSliceError {
     NullWithNonZeroLen,
@@ -745,7 +766,7 @@ pub unsafe extern "C" fn totaldrop_mac_validate_finder_urls_json(
                 "urls_json must not be null",
             );
         };
-        if urls_str.len() > MAX_FFI_JSON_ARRAY_BYTES {
+        if urls_str.len() > MAX_FFI_URLS_JSON_BYTES {
             return error_json(
                 "payload_too_large",
                 Some("sendAddFailed"),
@@ -1537,23 +1558,9 @@ pub unsafe extern "C" fn totaldrop_mac_session_start_send_files(
         let Ok(Some(paths_str)) = (unsafe { read_optional_c_str(paths_json) }) else {
             return 0;
         };
-        if paths_str.len() > MAX_FFI_JSON_ARRAY_BYTES {
-            return 0;
-        }
-        let Ok(raw_paths) = serde_json::from_str::<Vec<String>>(paths_str) else {
+        let Some(paths) = parse_send_file_paths(paths_str) else {
             return 0;
         };
-        if raw_paths.len() > totaldrop_macos_bridge::MAX_HANDOFF_ITEMS {
-            return 0;
-        }
-        let paths: Vec<PathBuf> = raw_paths
-            .into_iter()
-            .filter(|p| !p.trim().is_empty())
-            .map(PathBuf::from)
-            .collect();
-        if paths.is_empty() {
-            return 0;
-        }
         // SAFETY: Forwarded from this function's safety contract.
         let Ok(cfg_str) = (unsafe { read_optional_c_str(config_json) }) else {
             return 0;
@@ -2692,7 +2699,7 @@ mod tests {
         assert_eq!(bundle["locale"], "en");
 
         // Oversized files JSON array is rejected before serde_json parsing.
-        let huge_paths = format!("[\"{}\"]", "a".repeat(2 * 1024 * 1024 + 64));
+        let huge_paths = format!("[\"{}\"]", "a".repeat(MAX_FFI_PATHS_JSON_BYTES + 64));
         assert_eq!(
             unsafe {
                 totaldrop_mac_session_start_send_files(
@@ -2704,5 +2711,44 @@ mod tests {
             },
             0
         );
+    }
+
+    #[test]
+    fn parse_send_file_paths_honors_proto_entry_and_byte_limits() {
+        let make_paths_json = |count: usize| -> String {
+            let mut out = String::with_capacity(count * 4 + 2);
+            out.push('[');
+            for i in 0..count {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str("\"a\"");
+            }
+            out.push(']');
+            out
+        };
+
+        assert_eq!(parse_send_file_paths("[\" \", \"\"]"), None);
+
+        // Values above MAX_HANDOFF_ITEMS (10_000) up to MAX_ENTRIES (100_000) are accepted.
+        let over_handoff = make_paths_json(totaldrop_macos_bridge::MAX_HANDOFF_ITEMS + 1);
+        assert_eq!(
+            parse_send_file_paths(&over_handoff).map(|p| p.len()),
+            Some(totaldrop_macos_bridge::MAX_HANDOFF_ITEMS + 1)
+        );
+
+        let at_limit = make_paths_json(totaldrop_proto::limits::MAX_ENTRIES);
+        assert_eq!(
+            parse_send_file_paths(&at_limit).map(|p| p.len()),
+            Some(totaldrop_proto::limits::MAX_ENTRIES)
+        );
+
+        // One over MAX_ENTRIES is rejected.
+        let over_limit = make_paths_json(totaldrop_proto::limits::MAX_ENTRIES + 1);
+        assert_eq!(parse_send_file_paths(&over_limit), None);
+
+        // Byte cap above MAX_FFI_PATHS_JSON_BYTES is rejected before JSON parsing.
+        let oversized = format!("[\"{}\"]", "a".repeat(MAX_FFI_PATHS_JSON_BYTES));
+        assert_eq!(parse_send_file_paths(&oversized), None);
     }
 }
