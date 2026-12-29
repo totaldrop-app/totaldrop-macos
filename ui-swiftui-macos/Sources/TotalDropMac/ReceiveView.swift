@@ -770,13 +770,13 @@ public struct ReceiveView: View {
         let hasAlpha = (properties[kCGImagePropertyHasAlpha] as? Bool) == true
         let colorModel = properties[kCGImagePropertyColorModel] as? String
         switch colorModel {
-        case kCGImagePropertyColorModelGray as String:
+        case String(kCGImagePropertyColorModelGray):
             return hasAlpha ? 2 : 1
-        case kCGImagePropertyColorModelRGB as String:
+        case String(kCGImagePropertyColorModelRGB):
             return hasAlpha ? 4 : 3
-        case kCGImagePropertyColorModelCMYK as String:
+        case String(kCGImagePropertyColorModelCMYK):
             return hasAlpha ? 5 : 4
-        case kCGImagePropertyColorModelLab as String:
+        case String(kCGImagePropertyColorModelLab):
             return hasAlpha ? 4 : 3
         default:
             return 4
