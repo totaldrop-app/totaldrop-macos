@@ -32,6 +32,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
@@ -520,6 +521,41 @@ def verify_sha256_entry(file_path: Path, sums_path: Path | None) -> None:
         raise ValueError(f"SHA256SUMS missing entry for {file_path.name}")
 
 
+def _hdiutil_verify_with_retry(
+    dmg_path: Path,
+    max_attempts: int = 5,
+    base_delay: float = 1.5,
+    runner=subprocess.run,
+    sleeper=time.sleep,
+) -> None:
+    transient_markers = (
+        "resource temporarily unavailable",
+        "temporarily unavailable",
+        "resource busy",
+        "eagain",
+        "ebusy",
+    )
+    last_detail = ""
+    for attempt in range(1, max_attempts + 1):
+        proc = runner(
+            ["hdiutil", "verify", str(dmg_path)],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        if proc.returncode == 0:
+            return
+        combined = "\n".join(p.strip() for p in (proc.stderr or "", proc.stdout or "") if p and p.strip())
+        last_detail = combined or f"exit status {proc.returncode}"
+        lowered = last_detail.lower()
+        is_transient = any(marker in lowered for marker in transient_markers)
+        if not is_transient or attempt == max_attempts:
+            raise RuntimeError(
+                f"hdiutil verify failed for {dmg_path} after {attempt} attempt(s) (rc={proc.returncode}): {last_detail}"
+            )
+        sleeper(base_delay * attempt)
+
+
 def verify_dmg(
     dmg_path: Path,
     sums_path: Path | None,
@@ -530,7 +566,7 @@ def verify_dmg(
         raise ValueError(f"missing or empty DMG: {dmg_path}")
     verify_sha256_entry(dmg_path, sums_path)
     if check_native and shutil.which("hdiutil"):
-        subprocess.run(["hdiutil", "verify", str(dmg_path)], check=True, stdout=subprocess.DEVNULL)
+        _hdiutil_verify_with_retry(dmg_path)
     if require_developer_id:
         subprocess.run(
             ["codesign", "--verify", "--strict", "--verbose=2", str(dmg_path)],
@@ -1314,6 +1350,57 @@ def run_self_test() -> None:
             raise AssertionError(
                 f"expected --require-developer-id without --check-native to fail, rc={cli_proc.returncode} err={cli_proc.stderr!r}"
             )
+
+        # Unit test: _hdiutil_verify_with_retry recovers from transient resource contention.
+        attempts = 0
+        delays: list[float] = []
+
+        def _transient_runner(cmd, **kwargs):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                return subprocess.CompletedProcess(
+                    cmd,
+                    1,
+                    stdout="",
+                    stderr="hdiutil: verify failed - Resource temporarily unavailable\n",
+                )
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        _hdiutil_verify_with_retry(
+            valid_dmg,
+            max_attempts=3,
+            base_delay=0.5,
+            runner=_transient_runner,
+            sleeper=delays.append,
+        )
+        assert attempts == 2 and delays == [0.5], f"unexpected retry behavior: attempts={attempts}, delays={delays}"
+
+        # Unit test: _hdiutil_verify_with_retry fails immediately on corrupt DMG errors.
+        corrupt_attempts = 0
+
+        def _corrupt_runner(cmd, **kwargs):
+            nonlocal corrupt_attempts
+            corrupt_attempts += 1
+            return subprocess.CompletedProcess(
+                cmd,
+                1,
+                stdout="",
+                stderr="hdiutil: verify failed - image not recognized\n",
+            )
+
+        try:
+            _hdiutil_verify_with_retry(
+                valid_dmg,
+                max_attempts=3,
+                base_delay=0.5,
+                runner=_corrupt_runner,
+                sleeper=lambda _: (_ for _ in ()).throw(AssertionError("must not sleep on non-transient error")),
+            )
+        except RuntimeError as exc:
+            assert corrupt_attempts == 1 and "image not recognized" in str(exc), f"unexpected error: {exc}"
+        else:
+            raise AssertionError("expected corrupt DMG error to raise RuntimeError")
 
 
 def main() -> int:

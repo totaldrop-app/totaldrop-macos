@@ -263,6 +263,10 @@ jobs:
               echo "::error::Incomplete App Store Connect API secret set (require KEY_ID, ISSUER_ID, and KEY_P8_B64)."
               exit 1
             fi
+            if [[ -z "${INST_P12_B64}" ]]; then
+              echo "::error::App Store Connect Notary secrets are set, so Apple Developer ID Installer secrets must also be configured; refusing to run notarized verification with an unsigned .pkg."
+              exit 1
+            fi
             printf '%s' "${ASC_KEY_P8_B64}" | base64 --decode > "${ASC_KEY_PATH}"
             chmod 600 "${ASC_KEY_PATH}"
             echo "notarized=true" >>"${GITHUB_OUTPUT}"

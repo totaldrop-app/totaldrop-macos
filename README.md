@@ -64,11 +64,16 @@ python3 tools/verify-macos-bundle.py \
   --sha256sums dist/arm64/SHA256SUMS
 ```
 
-Verify artifact provenance before opening an unnotarized CI build:
+Verify checksums for a local or CI build:
 
 ```bash
 shasum -a 256 -c dist/arm64/SHA256SUMS
-gh attestation verify dist/arm64/TotalDrop-0.3.0-beta.6-arm64.dmg --repo totaldrop-app/totaldrop-macos
+```
+
+Verify Sigstore build provenance for a published `macos-v*` release installer (attested by `macos-release.yml`):
+
+```bash
+gh attestation verify TotalDrop-0.3.0-beta.6-arm64.dmg --repo totaldrop-app/totaldrop-macos
 ```
 
 ## License

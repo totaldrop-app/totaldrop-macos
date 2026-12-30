@@ -80,8 +80,8 @@ environment with required co-maintainer approval) to verify:
    - Tag version matches `crates/totaldrop-macos-ffi/Cargo.toml`
    - Tagged commit is an ancestor of `origin/main`
    - Inside-out TN3127 Developer ID signing + Apple Notary Service submission + stapling + `spctl --assess`
-   - Sigstore OIDC build provenance attestations (`actions/attest-build-provenance`) for all 6 installers.
-4. Publish the GitHub Release for `macos-v<VERSION>` attaching the 6 installers and consolidated `SHA256SUMS`.
+   - Sigstore OIDC build provenance attestations (`actions/attest-build-provenance`) for all 6 installers, `SHA256SUMS`, and both rendered Homebrew Casks.
+4. Publish the GitHub Release for `macos-v<VERSION>` attaching the 6 installers and the exact attested `SHA256SUMS` from the `totaldrop-macos-release-<VERSION>` workflow artifact (Homebrew workflows verify its attestation).
 
 ---
 
