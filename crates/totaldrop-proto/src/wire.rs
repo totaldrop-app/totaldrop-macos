@@ -756,7 +756,7 @@ impl Manifest {
 
 /// A message on the control stream (spec section 8), plus the key
 /// confirmation message of section 6.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum Control {
     /// Key confirmation under the hybrid session keys.
     Confirm,
@@ -819,6 +819,69 @@ pub enum Control {
         /// Field 2.
         reason: String,
     },
+}
+
+impl core::fmt::Debug for Control {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Confirm => f.write_str("Confirm"),
+            Self::Offer {
+                manifest,
+                content_key: _,
+                signature,
+                progress,
+                text,
+            } => f
+                .debug_struct("Offer")
+                .field("manifest", manifest)
+                .field("content_key", &"[REDACTED]")
+                .field("signature", signature)
+                .field("progress", progress)
+                .field("text", text)
+                .finish(),
+            Self::Accept {
+                transfer_id,
+                wanted,
+                progress,
+            } => f
+                .debug_struct("Accept")
+                .field("transfer_id", transfer_id)
+                .field("wanted", wanted)
+                .field("progress", progress)
+                .finish(),
+            Self::Reject {
+                transfer_id,
+                reason,
+            } => f
+                .debug_struct("Reject")
+                .field("transfer_id", transfer_id)
+                .field("reason", reason)
+                .finish(),
+            Self::EntryDone {
+                transfer_id,
+                index,
+                ok,
+            } => f
+                .debug_struct("EntryDone")
+                .field("transfer_id", transfer_id)
+                .field("index", index)
+                .field("ok", ok)
+                .finish(),
+            Self::Received { transfer_id, bytes } => f
+                .debug_struct("Received")
+                .field("transfer_id", transfer_id)
+                .field("bytes", bytes)
+                .finish(),
+            Self::Cancel {
+                transfer_id,
+                reason,
+            } => f
+                .debug_struct("Cancel")
+                .field("transfer_id", transfer_id)
+                .field("reason", reason)
+                .finish(),
+        }
+    }
 }
 
 impl Control {
@@ -1564,5 +1627,20 @@ mod tests {
         if let Ok(m) = DataHeader::decode(data) {
             assert_eq!(DataHeader::decode(&m.encode()).unwrap(), m);
         }
+    }
+
+    #[test]
+    fn offer_debug_redacts_content_key() {
+        let mut offer = sample_offer();
+        if let Control::Offer {
+            ref mut content_key,
+            ..
+        } = offer
+        {
+            *content_key = [0x5a; 32];
+        }
+        let rendered = format!("{offer:?}");
+        assert!(rendered.contains("content_key: \"[REDACTED]\""));
+        assert!(!rendered.contains("90, 90, 90"));
     }
 }

@@ -65,6 +65,12 @@ pub struct HandshakeInput<'a> {
     pub mailbox_id: [u8; 16],
 }
 
+impl Drop for HandshakeInput<'_> {
+    fn drop(&mut self) {
+        self.psk.zeroize();
+    }
+}
+
 fn prologue(mailbox_id: &[u8; 16]) -> Vec<u8> {
     let mut p = b"totaldrop/0".to_vec();
     p.extend_from_slice(mailbox_id);
@@ -112,10 +118,9 @@ pub async fn handshake(
 pub async fn handshake_on(
     mut send: quinn::SendStream,
     mut recv: quinn::RecvStream,
-    input: HandshakeInput<'_>,
+    mut input: HandshakeInput<'_>,
     initiator: bool,
 ) -> Result<SecureChannel> {
-    let mut psk = input.psk;
     let params: snow::params::NoiseParams = NOISE_XXPSK3
         .parse()
         .map_err(|_| Error::Protocol("noise parameters"))?;
@@ -123,7 +128,7 @@ pub async fn handshake_on(
     let builder = snow::Builder::new(params)
         .local_private_key(input.keys.static_secret())
         .map_err(noise_err)?
-        .psk(3, &psk)
+        .psk(3, &input.psk)
         .map_err(noise_err)?
         .prologue(&prologue)
         .map_err(noise_err)?;
@@ -133,7 +138,7 @@ pub async fn handshake_on(
         builder.build_responder()
     }
     .map_err(noise_err)?;
-    psk.zeroize();
+    input.psk.zeroize();
 
     // XX: -> e ; <- e, ee, s, es ; -> s, se, psk
     if initiator {
@@ -150,14 +155,15 @@ pub async fn handshake_on(
     if state.get_remote_static() != Some(&input.peer.static_key[..]) {
         return Err(Error::WrongCode);
     }
-    let h = state.get_handshake_hash().to_vec();
+    let h = zeroize::Zeroizing::new(state.get_handshake_hash().to_vec());
     let mut transport = state.into_transport_mode().map_err(noise_err)?;
 
     // Post-quantum hybrid step: the initiator encapsulates to the
     // responder's ML-KEM key and sends the ciphertext as the first
     // transport message.
-    let mut ss = if initiator {
+    let ss = if initiator {
         let (ct, ss) = kem_encapsulate(&input.peer.kem_key)?;
+        let ss = zeroize::Zeroizing::new(ss);
         let mut buf = vec![0u8; NOISE_MAX];
         let n = transport.write_message(&ct, &mut buf).map_err(noise_err)?;
         buf.truncate(n);
@@ -168,17 +174,18 @@ pub async fn handshake_on(
         let mut buf = vec![0u8; NOISE_MAX];
         let n = transport.read_message(&msg, &mut buf).map_err(noise_err)?;
         buf.truncate(n);
-        input.keys.decapsulate(&buf)?
+        zeroize::Zeroizing::new(input.keys.decapsulate(&buf)?)
     };
-    let (mut k_i2r, mut k_r2i) = session_keys(&h, &ss);
+    let (k_i2r, k_r2i) = session_keys(&h, &ss);
+    let k_i2r = zeroize::Zeroizing::new(k_i2r);
+    let k_r2i = zeroize::Zeroizing::new(k_r2i);
     let verification = totaldrop_crypto::channel::verification_indices(&h, &ss);
-    ss.zeroize();
-    let mut h = h;
-    h.zeroize();
+    drop(ss);
+    drop(h);
     drop(transport);
-    let (mut sealer, mut opener) = session(k_i2r, k_r2i, initiator);
-    k_i2r.zeroize();
-    k_r2i.zeroize();
+    let (mut sealer, mut opener) = session(*k_i2r, *k_r2i, initiator);
+    drop(k_i2r);
+    drop(k_r2i);
 
     // Key confirmation: nothing else flows until the peer proves it holds
     // the new keys.

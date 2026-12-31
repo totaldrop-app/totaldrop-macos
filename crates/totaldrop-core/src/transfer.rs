@@ -1303,12 +1303,31 @@ fn free_name(dir: &Path, name: &str, taken: &HashSet<String>) -> Result<String> 
 /// temporary name is removed. Filesystems without hard links fall back to a
 /// checked rename.
 fn place_no_clobber(tmp: &Path, dir: &Path, name: &str) -> Result<PathBuf> {
+    place_no_clobber_with(tmp, dir, name, |p| std::fs::remove_file(p))
+}
+
+fn place_no_clobber_with<F>(
+    tmp: &Path,
+    dir: &Path,
+    name: &str,
+    mut remove_tmp: F,
+) -> Result<PathBuf>
+where
+    F: FnMut(&Path) -> std::io::Result<()>,
+{
     let mut taken = HashSet::new();
     for _ in 0..10_000 {
         let candidate = dir.join(free_name(dir, name, &taken)?);
         match std::fs::hard_link(tmp, &candidate) {
             Ok(()) => {
-                std::fs::remove_file(tmp)?;
+                // Never unlink `candidate` by pathname on a `remove_file(tmp)` failure:
+                // another writer may have replaced `candidate` after `hard_link`, and
+                // returning `Err` lets `PartFile` retry cleanup of `tmp` only.
+                if let Err(err) = remove_tmp(tmp)
+                    && err.kind() != std::io::ErrorKind::NotFound
+                {
+                    return Err(err.into());
+                }
                 return Ok(candidate);
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -1442,10 +1461,7 @@ async fn receive_stream(
     ));
     // Opened right here, not on a blocking thread: an abort between an
     // asynchronous open finishing and the guard below would leave the file.
-    let std_file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&tmp_path)?;
+    let std_file = create_private_file(&tmp_path)?;
     // From here on the partial file goes away unless it is placed, also
     // when this task is aborted.
     let part = PartFile {
@@ -1518,6 +1534,21 @@ async fn receive_stream(
     }
 }
 
+/// Creates a staging `.part` or `check_destination` probe file exclusively with owner-only
+/// `0o600` permissions on Unix. Placed files intentionally retain `0o600` (consistent with
+/// open PR `totaldrop#1005`) so received transfers are not readable by other local accounts
+/// in shared folders.
+fn create_private_file(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path)
+}
+
 /// Check the folder a receive will write into, before anything is shared:
 /// it must exist, be a folder and be writable. A symbolic link given as the
 /// folder itself is followed; nothing beneath it ever is. Returns the folder
@@ -1538,10 +1569,7 @@ pub fn check_destination(dest: &Path) -> Result<PathBuf> {
         ".totaldrop-check-{}",
         tag.iter().map(|b| format!("{b:02x}")).collect::<String>()
     ));
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&probe)?;
+    create_private_file(&probe)?;
     let _ = std::fs::remove_file(&probe);
     Ok(dest.to_path_buf())
 }
@@ -2525,6 +2553,70 @@ mod tests {
         assert_eq!(std::fs::read(dir.join("a.txt")).unwrap(), b"old");
         assert_eq!(std::fs::read(&placed).unwrap(), b"new");
         assert!(!dir.join(".tmp1").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn place_no_clobber_treats_not_found_on_tmp_removal_as_success() {
+        let mut tag = [0u8; 6];
+        getrandom::fill(&mut tag).unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "td-place-nf-{}",
+            tag.iter().map(|b| format!("{b:02x}")).collect::<String>()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let tmp = dir.join(".tmp1");
+        std::fs::write(&tmp, b"payload").unwrap();
+
+        let placed = place_no_clobber_with(&tmp, &dir, "a.txt", |p| {
+            std::fs::remove_file(p).unwrap();
+            Err(std::io::Error::from(std::io::ErrorKind::NotFound))
+        })
+        .unwrap();
+        assert_eq!(placed, dir.join("a.txt"));
+        assert_eq!(std::fs::read(&placed).unwrap(), b"payload");
+        assert!(!tmp.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn place_no_clobber_preserves_candidate_and_replacement_on_tmp_removal_error() {
+        let mut tag = [0u8; 6];
+        getrandom::fill(&mut tag).unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "td-place-err-{}",
+            tag.iter().map(|b| format!("{b:02x}")).collect::<String>()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Case 1: unreplaced published candidate remains intact on tmp removal failure.
+        let tmp1 = dir.join(".tmp1");
+        std::fs::write(&tmp1, b"verified-bytes").unwrap();
+        let err = place_no_clobber_with(&tmp1, &dir, "a.txt", |_| {
+            Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+        })
+        .unwrap_err();
+        assert!(
+            matches!(err, Error::Io(ref e) if e.kind() == std::io::ErrorKind::PermissionDenied)
+        );
+        assert_eq!(std::fs::read(dir.join("a.txt")).unwrap(), b"verified-bytes");
+        assert!(tmp1.exists());
+
+        // Case 2: if another writer replaces the candidate before tmp removal fails,
+        // cleanup MUST NOT unlink the unrelated replacement file.
+        let tmp2 = dir.join(".tmp2");
+        let target = dir.join("b.txt");
+        std::fs::write(&tmp2, b"incoming").unwrap();
+        let err2 = place_no_clobber_with(&tmp2, &dir, "b.txt", |_| {
+            std::fs::remove_file(&target).unwrap();
+            std::fs::write(&target, b"unrelated-writer-data").unwrap();
+            Err(std::io::Error::from(std::io::ErrorKind::IsADirectory))
+        })
+        .unwrap_err();
+        assert!(matches!(err2, Error::Io(ref e) if e.kind() == std::io::ErrorKind::IsADirectory));
+        assert_eq!(std::fs::read(&target).unwrap(), b"unrelated-writer-data");
+        assert_eq!(std::fs::read(&tmp2).unwrap(), b"incoming");
+
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -3538,5 +3630,51 @@ mod tests {
             "expected Error::Stopped after first chunk stop, got {err:?}"
         );
         assert_eq!(fired.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_staging_file_has_mode_0600_on_unix() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "totaldrop-core-mode-0600-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let part = dir.join(".totaldrop-test.part");
+
+        let file = create_private_file(&part).unwrap();
+        drop(file);
+
+        let mode = std::fs::symlink_metadata(&part)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            mode, 0o600,
+            "expected 0600 staging permissions, got {mode:o}"
+        );
+
+        let err = create_private_file(&part).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+
+        let placed = place_no_clobber(&part, &dir, "received.txt").unwrap();
+        let placed_mode = std::fs::symlink_metadata(&placed)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            placed_mode, 0o600,
+            "expected 0600 placed permissions, got {placed_mode:o}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
